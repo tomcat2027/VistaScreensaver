@@ -14,7 +14,7 @@ Open-source **4K HDR aerial screensaver for Android TV** (`cn.hometv.vista`, Apa
 
 ## 界面预览 · Screenshots
 
-| 影院舞台首页（默认地球极光） | 底部五境卡片焦点联动（海洋） |
+| 影院舞台首页（默认地球极光） | 底部五境卡片焦点联动（地球） |
 |---|---|
 | ![Cinema Stage Hero](docs/screenshots/stage-hero.png) | ![Cinema Stage Ocean](docs/screenshots/stage-ocean.png) |
 
