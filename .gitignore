@@ -1,0 +1,16 @@
+*.iml
+.gradle/
+build/
+**/build/
+local.properties
+.idea/
+.DS_Store
+._*
+captures/
+.externalNativeBuild/
+.cxx/
+*.jks
+*.keystore
+*.p12
+*.pem
+!vistaapp/src/main/res/raw/apple_root_ca.pem

@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name">Vista Screensaver</string>
+    <string name="preset_pure">Pure</string>
+    <string name="preset_cinema">Cinema</string>
+    <string name="preset_ambient">Ambient</string>
+    <string name="music_title_playing">♪ Now Playing · %1$s</string>
+    <string name="music_title_paused">♪ %1$s</string>
+    <string name="vista_unavailable">No scenic clips available. Check network or offline cache.</string>
+
+    <string name="home_subtitle">4K Vista Screensaver</string>
+    <string name="nav_play_now">Play Now</string>
+    <string name="nav_categories">Categories</string>
+    <string name="nav_quality">Quality &amp; Playback</string>
+    <string name="nav_display">Overlay &amp; Display</string>
+    <string name="nav_cache">Cache &amp; Offline</string>
+    <string name="nav_dream_about">System Dream &amp; About</string>
+
+    <string name="play_now_button">Play Vista Now</string>
+    <string name="play_now_desc">Full-screen 4K HDR / SDR hardware playback with borderless overlays</string>
+    <string name="play_ready_summary" tools:ignore="PluralsCandidate">%1$d clips ready · %2$s · %3$s cached</string>
+    <string name="play_ready_loading">Loading scenic catalog… · %1$s</string>
+    <string name="play_offline_empty_hint">Offline-only mode is active with 0 cached clips. Cache a category or disable Offline-only to stream.</string>
+    <string name="play_remote_hint">Remote: Left/Right skips clips · Up/Down switches overlay preset · OK/Back exits</string>
+
+    <string name="cat_city">City</string>
+    <string name="cat_earth">Earth</string>
+    <string name="cat_ocean">Ocean</string>
+    <string name="cat_landscape">Landscape</string>
+    <string name="cat_underwater">Underwater</string>
+    <string name="cat_count_summary" tools:ignore="PluralsCandidate">%1$d clips · %2$d cached</string>
+    <string name="cat_last_required_toast">Keep at least one category enabled</string>
+    <string name="state_on">ON</string>
+    <string name="state_off">OFF</string>
+
+    <string name="row_quality_title">Video Quality</string>
+    <string name="quality_auto">Auto</string>
+    <string name="quality_4k_hdr">4K HDR·DV</string>
+    <string name="quality_4k_sdr">4K SDR</string>
+    <string name="quality_1080_sdr">1080p SDR</string>
+    <string name="row_playback_order_title">Playback Order</string>
+    <string name="order_shuffle">Shuffle</string>
+    <string name="order_sequential">Sequential</string>
+    <string name="row_afr_title">Auto Frame Rate (AFR)</string>
+    <string name="row_afr_desc_supported">Match display refresh rate on Android 11+ (opt-in)</string>
+    <string name="row_afr_desc_unsupported">Requires Android 11+ (API 30); unavailable on this TV</string>
+    <string name="row_afr_unsupported_toast">Auto Frame Rate requires Android 11 (API 30) or higher</string>
+    <string name="row_day_night_title">Day/Night Smart Match</string>
+    <string name="row_day_night_desc">Prioritize daytime scenes by day and night/aurora views after dusk</string>
+    <string name="row_duration_title">Protection Duration</string>
+    <string name="duration_15m">15 min</string>
+    <string name="duration_30m">30 min</string>
+    <string name="duration_60m">60 min</string>
+    <string name="duration_unlimited">Unlimited</string>
+
+    <string name="row_preset_title">Overlay Preset</string>
+    <string name="row_poi_lang_title">Landmark Title Language</string>
+    <string name="poi_lang_zh">中文</string>
+    <string name="poi_lang_en">English</string>
+    <string name="poi_lang_off">Off</string>
+    <string name="row_drift_title">OLED Burn-in Drift</string>
+    <string name="row_drift_desc">Gently drift floating text within 12 dp to protect OLED panels</string>
+
+    <string name="row_offline_only_title">Offline-Only Mode</string>
+    <string name="row_offline_only_desc">Play only locally cached videos without network requests</string>
+    <string name="row_auto_warmup_title">Pre-cache Next Clip</string>
+    <string name="row_auto_warmup_desc">Silently cache 1–2 upcoming clips during playback for instant next launch</string>
+    <string name="hero_brand_title">Vista 4K</string>
+    <string name="hero_brand_subtitle">Direct 4K HDR aerial cinema and deep-ocean sanctuary crafted for your living room display.</string>
+    <string name="hero_enter_cta">▶  Enter Vista</string>
+    <string name="hero_prefs_cta">Preferences</string>
+    <string name="drawer_title">Preferences</string>
+    <string name="drawer_back_hint">← → Switch tab  ·  Back to close</string>
+    <string name="tab_playback">Playback</string>
+    <string name="tab_display">Display</string>
+    <string name="tab_cache_system">Cache &amp; System</string>
+    <string name="section_system_about">System Screensaver &amp; About</string>
+    <string name="stage_remote_hint">Remote: Arrows browse scenes · OK toggles scene · Menu opens preferences</string>
+    <string name="card_meta_short">%1$d clips · %2$d cached</string>
+    <string name="card_meta_loading">Loading…</string>
+    <string name="card_status_on">Active</string>
+    <string name="card_status_off">Hidden</string>
+    <string name="cat_tagline_city">Glide over glowing harbors and skylines across the world’s iconic cities.</string>
+    <string name="cat_tagline_earth">Watch curved horizons, golden night grids, and silent auroras from orbit.</string>
+    <string name="cat_tagline_ocean">Follow rolling sapphire swells, sea cliffs, and glacial Nordic fjords.</string>
+    <string name="cat_tagline_landscape">Soar across granite spires, Great Wall ridges, and Icelandic icefields.</string>
+    <string name="cat_tagline_underwater">Drift through sunlit kelp forests, reefs, whales, and luminous jellyfish.</string>
+    <string name="preview_poi_title_zh">优胜美地半穹顶</string>
+    <string name="preview_poi_sub_zh">冰川雕琢的花岗岩绝壁迎着斜阳，巍然矗立于峡谷尽头</string>
+    <string name="preview_poi_title_en">Half Dome, Yosemite</string>
+    <string name="preview_poi_sub_en">Glacier-carved granite rises above the quiet valley floor</string>
+    <string name="preview_date_sample">Mon, Dec 28</string>
+    <string name="preview_weather_sample">22° · Partly Cloudy</string>
+    <string name="preview_pure_hint">Pure frame · No overlay text</string>
+    <string name="row_cache_cap_title">Cache Capacity Limit</string>
+    <string name="cap_512m">512 MB</string>
+    <string name="cap_1g">1 GB</string>
+    <string name="cap_2g">2 GB</string>
+    <string name="cap_4g">4 GB</string>
+    <string name="row_cache_usage_title">Cache Storage</string>
+    <string name="cache_usage_desc">Used %1$s of %2$s cap</string>
+    <string name="cache_usage_desc_pending">Used %1$s of %2$s cap (saved %3$s, pending)</string>
+    <string name="action_clear_cache">Clear Cache</string>
+    <string name="action_clear_cache_confirm">Confirm Clear?</string>
+    <string name="cache_cleared_toast">Vista cache cleared</string>
+    <string name="cache_cap_too_small">A clip exceeds the cache limit. Increase the limit or lower the quality.</string>
+    <string name="cache_cap_deferred_toast">Cache limit saved; applies on restart or when idle</string>
+    <string name="cache_download_section_title">Offline Category Cache</string>
+    <string name="action_download">Download</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_all_cached">Cached</string>
+    <string name="download_progress_fmt">Downloading %1$d/%2$d · %3$d%% (%4$s / %5$s)</string>
+    <string name="download_progress_unknown_fmt">Downloading %1$d/%2$d · %3$s</string>
+    <string name="download_complete_toast">Category cache complete</string>
+    <string name="download_partial_toast" tools:ignore="PluralsCandidate">Cache finished (%1$d failed)</string>
+    <string name="download_cancelled_toast">Download cancelled</string>
+    <string name="download_already_cached_toast">All clips in this category are already cached</string>
+
+    <string name="row_dream_title">System Screensaver (Dream)</string>
+    <string name="row_dream_desc">Select Vista Screensaver in Android TV system display settings</string>
+    <string name="action_open_dream">Open System Picker</string>
+    <string name="dream_unavailable_toast">This TV hides the Dream picker; open System Settings → Display/Screensaver if supported.</string>
+    <string name="about_version_fmt">Version %1$s</string>
+    <string name="about_apache_notice">Open-source software licensed under the Apache License 2.0 (includes AndroidX Media3).</string>
+    <string name="about_copyright_disclaimer">Video copyright belongs to the original copyright holders; this app does not host copyrighted videos.</string>
+</resources>

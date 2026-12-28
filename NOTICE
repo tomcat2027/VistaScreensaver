@@ -1,0 +1,33 @@
+Vista Screensaver (极境屏保)
+Copyright 2026 HomeTV Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Third-Party Components
+----------------------
+- AndroidX Media3 (ExoPlayer, DataSource, Database, Common)
+  Licensed under the Apache License, Version 2.0.
+  https://github.com/androidx/media
+
+Clean-Room Statement
+--------------------
+This project is an independent clean-room implementation written from scratch.
+No source code, strings, icons, or assets were copied from GPL-3.0 projects
+such as AerialViews.
+
+Media Disclaimer
+----------------
+Scenic video streams are fetched directly from public HTTPS endpoints at
+sylvan.apple.com. This repository does NOT host, proxy, or redistribute any
+copyrighted video files. All rights to the video content remain with their
+respective copyright holders.
