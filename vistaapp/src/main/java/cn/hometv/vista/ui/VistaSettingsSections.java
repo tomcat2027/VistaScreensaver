@@ -91,8 +91,8 @@ final class VistaSettingsSections {
     static String qualityLabel(Context ctx, String mode) {
         if (VistaSettings.QUALITY_UHD_HDR.equals(mode)) return ctx.getString(R.string.quality_4k_hdr);
         if (VistaSettings.QUALITY_UHD_SDR.equals(mode)) return ctx.getString(R.string.quality_4k_sdr);
-        if (VistaSettings.QUALITY_FHD_SDR.equals(mode)) return ctx.getString(R.string.quality_1080_sdr);
-        return ctx.getString(R.string.quality_auto);
+        if (VistaSettings.QUALITY_AUTO.equals(mode)) return ctx.getString(R.string.quality_auto);
+        return ctx.getString(R.string.quality_1080_sdr);
     }
 
     static String formatDownloadProgress(Context ctx, VistaSettingsActions actions) {

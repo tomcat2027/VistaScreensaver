@@ -34,16 +34,16 @@ public final class VistaQualityPolicy {
 
         /** Maps persisted {@link VistaSettings} wire strings to a {@link QualityMode}. */
         public static QualityMode fromSetting(String raw) {
+            if (VistaSettings.QUALITY_AUTO.equals(raw)) {
+                return AUTO;
+            }
             if (VistaSettings.QUALITY_UHD_HDR.equals(raw)) {
                 return UHD_HDR;
             }
             if (VistaSettings.QUALITY_UHD_SDR.equals(raw)) {
                 return UHD_SDR;
             }
-            if (VistaSettings.QUALITY_FHD_SDR.equals(raw)) {
-                return FHD_SDR;
-            }
-            return AUTO;
+            return FHD_SDR;
         }
     }
 
@@ -115,8 +115,9 @@ public final class VistaQualityPolicy {
 
     /**
      * Picks the starting quality tier from mode, HDR/DV display support, and HEVC 10-bit decode
-     * capability. When {@code supportsHevc10Bit} is false in {@link QualityMode#AUTO}, starts at
-     * {@link QualityTier#FHD_AVC} (8-bit H.264) to avoid 3 failing HEVC 10-bit probes.
+     * capability. When {@code supportsHevc10Bit} is false in {@link QualityMode#AUTO} or
+     * {@link QualityMode#FHD_SDR}, starts at {@link QualityTier#FHD_AVC} (8-bit H.264) so 8-bit-only
+     * TVs never waste a first-frame timeout on an undecodable HEVC 10-bit probe.
      */
     public QualityTier initialTier(
             QualityMode mode, boolean supportsHdr, boolean supportsDv, boolean supportsHevc10Bit) {
@@ -127,7 +128,7 @@ public final class VistaQualityPolicy {
             case UHD_SDR:
                 return QualityTier.UHD_SDR;
             case FHD_SDR:
-                return QualityTier.FHD_SDR;
+                return supportsHevc10Bit ? QualityTier.FHD_SDR : QualityTier.FHD_AVC;
             case AUTO:
             default:
                 if (!supportsHevc10Bit) {
@@ -188,7 +189,8 @@ public final class VistaQualityPolicy {
 
     /**
      * Selects the best usable tier for {@code clip}, honoring {@code supportsHevc10Bit} in
-     * {@link QualityMode#AUTO} mode and preferring cached tiers when requested.
+     * {@link QualityMode#AUTO} and {@link QualityMode#FHD_SDR} modes and preferring cached tiers
+     * when requested.
      */
     public QualityTier selectTier(
             VistaClip clip,
@@ -203,7 +205,8 @@ public final class VistaQualityPolicy {
             return null;
         }
         QualityMode effective = mode != null ? mode : QualityMode.AUTO;
-        boolean avcOnly = effective == QualityMode.AUTO && !supportsHevc10Bit;
+        boolean avcOnly = (effective == QualityMode.AUTO || effective == QualityMode.FHD_SDR)
+                && !supportsHevc10Bit;
         QualityTier preferred = initialTier(effective, supportsHdr, supportsDv, supportsHevc10Bit);
         if (offlineOnly || preferCached) {
             QualityTier cached = avcOnly

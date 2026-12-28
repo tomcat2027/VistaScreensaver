@@ -165,7 +165,40 @@ public final class VistaQualityPolicyTest {
         assertEquals(QualityMode.UHD_HDR, QualityMode.fromSetting(VistaSettings.QUALITY_UHD_HDR));
         assertEquals(QualityMode.UHD_SDR, QualityMode.fromSetting(VistaSettings.QUALITY_UHD_SDR));
         assertEquals(QualityMode.FHD_SDR, QualityMode.fromSetting(VistaSettings.QUALITY_FHD_SDR));
-        assertEquals(QualityMode.AUTO, QualityMode.fromSetting("unknown"));
+        assertEquals(QualityMode.FHD_SDR, QualityMode.fromSetting("unknown"));
+        assertEquals(QualityMode.FHD_SDR, QualityMode.fromSetting(null));
+
+        // FHD_SDR honors HEVC 10-bit capability and starts directly on 8-bit AVC when missing.
+        assertEquals(QualityTier.FHD_SDR, policy.initialTier(QualityMode.FHD_SDR, false, false, true));
+        assertEquals(QualityTier.FHD_AVC, policy.initialTier(QualityMode.FHD_SDR, true, true, false));
+    }
+
+    @Test
+    public void defaultFhdSdrRestrictsToAvcWhenHevc10BitUnsupported() {
+        VistaClip withAvc = sampleClip(URL_HDR, URL_SDR, URL_FHD, URL_AVC);
+        VistaClip withoutAvc = sampleClip(URL_HDR, URL_SDR, URL_FHD, null);
+        EnumSet<QualityTier> hevcOnlyCached = EnumSet.of(
+                QualityTier.UHD_HDR, QualityTier.UHD_SDR, QualityTier.FHD_SDR);
+
+        // HEVC 10-bit capable: online FHD_SDR picks FHD_SDR.
+        assertEquals(QualityTier.FHD_SDR, policy.selectTier(
+                withAvc, QualityMode.FHD_SDR, true, true, true, false, false, Collections.emptySet()));
+        // 8-bit only: online picks FHD_AVC directly.
+        assertEquals(QualityTier.FHD_AVC, policy.selectTier(
+                withAvc, QualityMode.FHD_SDR, true, true, false, false, false, Collections.emptySet()));
+        // 8-bit only + preferCached with HEVC-only cache ignores HEVC cache and streams AVC.
+        assertEquals(QualityTier.FHD_AVC, policy.selectTier(
+                withAvc, QualityMode.FHD_SDR, true, true, false, false, true, hevcOnlyCached));
+        // 8-bit only + offline with only HEVC cached returns null (never undecodable HEVC).
+        assertNull(policy.selectTier(
+                withAvc, QualityMode.FHD_SDR, true, true, false, true, true, hevcOnlyCached));
+        // 8-bit only + offline with cached AVC selects AVC.
+        assertEquals(QualityTier.FHD_AVC, policy.selectTier(
+                withAvc, QualityMode.FHD_SDR, true, true, false, true, true,
+                EnumSet.of(QualityTier.FHD_SDR, QualityTier.FHD_AVC)));
+        // 8-bit only + clip without AVC URL returns null.
+        assertNull(policy.selectTier(
+                withoutAvc, QualityMode.FHD_SDR, true, true, false, false, false, Collections.emptySet()));
     }
 
     @Test

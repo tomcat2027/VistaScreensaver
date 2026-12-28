@@ -24,7 +24,7 @@ public final class VistaSettingsTest {
         assertEquals(EnumSet.allOf(VistaCategory.class), settings.enabledCategories());
         assertTrue(settings.shuffle());
         assertFalse(settings.offlineOnly());
-        assertEquals(VistaSettings.QUALITY_AUTO, settings.qualityMode());
+        assertEquals(VistaSettings.QUALITY_FHD_SDR, settings.qualityMode());
         assertEquals(VistaSettings.PRESET_CINEMA, settings.overlayPreset());
         assertTrue(settings.burnInDrift());
         assertTrue(settings.dayNightMatch());
@@ -75,6 +75,14 @@ public final class VistaSettingsTest {
         assertEquals(VistaSettings.PRESET_CINEMA, reader.overlayPreset());
         writer.setOverlayPreset("living");
         assertEquals(VistaSettings.PRESET_AMBIENT, reader.overlayPreset());
+
+        // Explicit user choices (including Auto) survive the new 1080p SDR default.
+        writer.setQualityMode(VistaSettings.QUALITY_AUTO);
+        assertEquals(VistaSettings.QUALITY_AUTO, reader.qualityMode());
+        writer.setQualityMode(VistaSettings.QUALITY_UHD_HDR);
+        assertEquals(VistaSettings.QUALITY_UHD_HDR, reader.qualityMode());
+        writer.setQualityMode("bogus");
+        assertEquals(VistaSettings.QUALITY_FHD_SDR, reader.qualityMode());
 
         writer.setPoiLanguage("invalid");
         assertEquals("zh", reader.poiLanguage());

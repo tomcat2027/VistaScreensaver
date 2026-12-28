@@ -103,7 +103,7 @@ public final class VistaSettings {
     }
 
     public String qualityMode() {
-        return normalizeQualityMode(store.getString(KEY_QUALITY_MODE, QUALITY_AUTO));
+        return normalizeQualityMode(store.getString(KEY_QUALITY_MODE, QUALITY_FHD_SDR));
     }
 
     public void setQualityMode(String qualityMode) {
@@ -202,12 +202,14 @@ public final class VistaSettings {
     }
 
     private static String normalizeQualityMode(String raw) {
-        if (QUALITY_UHD_HDR.equals(raw)
+        if (QUALITY_AUTO.equals(raw)
+                || QUALITY_UHD_HDR.equals(raw)
                 || QUALITY_UHD_SDR.equals(raw)
                 || QUALITY_FHD_SDR.equals(raw)) {
             return raw;
         }
-        return QUALITY_AUTO;
+        // Compatibility-first default: 1080p SDR starts fast and avoids fake-HDR tone mapping.
+        return QUALITY_FHD_SDR;
     }
 
     private static String normalizeOverlayPreset(String raw) {
