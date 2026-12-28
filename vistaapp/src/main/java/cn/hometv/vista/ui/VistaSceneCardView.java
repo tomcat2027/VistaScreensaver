@@ -6,11 +6,13 @@ import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.animation.DecelerateInterpolator;
 
 import cn.hometv.vista.data.VistaCategory;
@@ -61,7 +63,18 @@ final class VistaSceneCardView extends View {
         this.density = context.getResources().getDisplayMetrics().density;
         setFocusable(true);
         setFocusableInTouchMode(false);
+        setDefaultFocusHighlightEnabled(false);
         setClickable(true);
+        setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                int w = view.getWidth();
+                int h = view.getHeight();
+                if (w > 0 && h > 0) {
+                    outline.setRoundRect(0, 0, w, h, dp(CORNER_RADIUS_DP));
+                }
+            }
+        });
 
         rimPaint.setStyle(Paint.Style.STROKE);
         focusGlowPaint.setStyle(Paint.Style.STROKE);

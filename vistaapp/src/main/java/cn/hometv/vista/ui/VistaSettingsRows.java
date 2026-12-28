@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -12,6 +13,8 @@ import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import java.util.Locale;
 
 /**
  * Refined TV D-pad UI builders for the Cinema Stage home screen and 3-tab settings drawer.
@@ -44,6 +47,52 @@ final class VistaSettingsRows {
         }
         VistaGlassCard.applyTextHalo(tv, color);
         return tv;
+    }
+
+    static LinearLayout createBrandHeader(
+            Context ctx, float density, String appName, String brandTag) {
+        LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Glowing aurora dot (outer radial bloom + crisp inner core, zero clipPath/saveLayerAlpha).
+        GradientDrawable glow = new GradientDrawable();
+        glow.setShape(GradientDrawable.OVAL);
+        glow.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        glow.setGradientRadius(density * 7f);
+        glow.setColors(new int[]{0x805CE1FF, 0x265CE1FF, 0x005CE1FF});
+
+        GradientDrawable core = new GradientDrawable();
+        core.setShape(GradientDrawable.OVAL);
+        core.setColor(0xFF8BE4FF);
+
+        LayerDrawable dotDrawable = new LayerDrawable(new GradientDrawable[]{glow, core});
+        int coreInset = dp(density, 4);
+        dotDrawable.setLayerInset(1, coreInset, coreInset, coreInset, coreInset);
+
+        View dot = new View(ctx);
+        dot.setBackground(dotDrawable);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(
+                dp(density, 14), dp(density, 14));
+        dotLp.rightMargin = dp(density, 8);
+        header.addView(dot, dotLp);
+
+        TextView brand = createText(ctx, 16.5f, INK_PRIMARY, true, true);
+        brand.setText(appName);
+        header.addView(brand);
+
+        if (brandTag != null && !brandTag.isEmpty()
+                && !appName.toLowerCase(Locale.ROOT).contains(brandTag.toLowerCase(Locale.ROOT))) {
+            TextView tag = createText(ctx, 11.5f, 0x999AD5F5, true, true);
+            tag.setText(brandTag);
+            tag.setLetterSpacing(0.14f);
+            LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tagLp.leftMargin = dp(density, 10);
+            tagLp.topMargin = dp(density, 1);
+            header.addView(tag, tagLp);
+        }
+        return header;
     }
 
     static TextView createSubsectionLabel(Context ctx, float density, String title) {

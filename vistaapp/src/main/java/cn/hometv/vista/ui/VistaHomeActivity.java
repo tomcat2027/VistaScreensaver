@@ -12,7 +12,6 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -241,22 +240,14 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
         noClip(stage);
         stage.setPadding(dp(48), dp(28), dp(48), dp(24));
 
-        // 1. Minimal Top Bar: brand icon + name on left, live inline status pill on right.
+        // 1. Minimal Top Bar: glowing aurora brand mark on left, live inline status pill on right.
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
 
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(R.mipmap.ic_launcher);
-        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(28), dp(28));
-        logoLp.rightMargin = dp(10);
-        topBar.addView(logo, logoLp);
-
-        TextView brand = VistaSettingsRows.createText(
-                this, 16.5f, VistaSettingsRows.INK_PRIMARY, true, true);
-        brand.setText(R.string.app_name);
-        topBar.addView(brand, new LinearLayout.LayoutParams(
+        LinearLayout brandHeader = VistaSettingsRows.createBrandHeader(
+                this, density, getString(R.string.app_name), "VISTA");
+        topBar.addView(brandHeader, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         statusPillView = VistaSettingsRows.createText(
