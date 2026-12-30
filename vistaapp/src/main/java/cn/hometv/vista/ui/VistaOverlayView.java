@@ -267,8 +267,7 @@ public final class VistaOverlayView extends FrameLayout {
     }
 
     private void updateTick() {
-        String pattern = DateFormat.is24HourFormat(getContext()) ? "HH:mm" : "h:mm";
-        String timeText = new SimpleDateFormat(pattern, Locale.getDefault()).format(new Date());
+        String timeText = VistaOverlayPolicy.formatClock24h(System.currentTimeMillis(), ZoneId.systemDefault());
         if (!timeText.equals(lastTimeText)) {
             lastTimeText = timeText;
             clockView.setText(timeText);

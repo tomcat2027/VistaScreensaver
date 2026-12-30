@@ -6,6 +6,10 @@ import cn.hometv.vista.data.VistaSettings;
 import cn.hometv.vista.ui.VistaOverlayPolicy.KeyAction;
 import org.junit.Test;
 
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.Locale;
+
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -187,5 +191,26 @@ public final class VistaOverlayPolicyTest {
         // Guard negative corrupt saved value and overflow on extreme timeout.
         assertEquals(0L, VistaOverlayPolicy.resolveTimeoutDeadline(true, -42L, 1_000L, 10_000L));
         assertEquals(Long.MAX_VALUE, VistaOverlayPolicy.resolveTimeoutDeadline(false, 0L, Long.MAX_VALUE - 5L, 100L));
+    }
+
+    @Test
+    public void formatsClockIn24HourRegardlessOfLocale() {
+        ZoneId zone = ZoneId.of("Asia/Shanghai");
+        Locale previous = Locale.getDefault();
+        try {
+            for (Locale locale : new Locale[]{Locale.SIMPLIFIED_CHINESE, Locale.US}) {
+                Locale.setDefault(locale);
+                assertEquals("00:05", VistaOverlayPolicy.formatClock24h(
+                        LocalDateTime.of(2026, 12, 30, 0, 5).atZone(zone).toInstant().toEpochMilli(), zone));
+                assertEquals("09:30", VistaOverlayPolicy.formatClock24h(
+                        LocalDateTime.of(2026, 12, 30, 9, 30).atZone(zone).toInstant().toEpochMilli(), zone));
+                assertEquals("15:39", VistaOverlayPolicy.formatClock24h(
+                        LocalDateTime.of(2026, 12, 30, 15, 39).atZone(zone).toInstant().toEpochMilli(), zone));
+                assertEquals("23:59", VistaOverlayPolicy.formatClock24h(
+                        LocalDateTime.of(2026, 12, 30, 23, 59).atZone(zone).toInstant().toEpochMilli(), zone));
+            }
+        } finally {
+            Locale.setDefault(previous);
+        }
     }
 }

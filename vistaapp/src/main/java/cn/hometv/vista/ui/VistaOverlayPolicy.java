@@ -2,6 +2,11 @@ package cn.hometv.vista.ui;
 
 import android.view.KeyEvent;
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+
 /**
  * Pure deterministic policies for overlay preset cycling, OLED burn-in drift, and D-pad mapping.
  */
@@ -17,6 +22,7 @@ public final class VistaOverlayPolicy {
     private static final double TWO_PI = Math.PI * 2.0;
 
     private static final OverlayPreset[] PRESETS = OverlayPreset.values();
+    private static final DateTimeFormatter CLOCK_24H = DateTimeFormatter.ofPattern("HH:mm", Locale.US);
 
     /** Deterministic remote-control action produced by {@link #decideKey(int)}. */
     public enum KeyAction {
@@ -116,6 +122,12 @@ public final class VistaOverlayPolicy {
         }
         long safeNow = Math.max(0L, nowElapsedMs);
         return safeNow >= Long.MAX_VALUE - timeoutMs ? Long.MAX_VALUE : safeNow + timeoutMs;
+    }
+
+    /** Formats {@code epochMs} in strict zero-padded 24-hour {@code HH:mm} form. */
+    public static String formatClock24h(long epochMs, ZoneId zone) {
+        ZoneId safeZone = zone != null ? zone : ZoneId.systemDefault();
+        return Instant.ofEpochMilli(epochMs).atZone(safeZone).format(CLOCK_24H);
     }
 
     private static int floorMod(int value, int mod) {
