@@ -369,7 +369,10 @@ final class SharedVistaCache {
             String url,
             long maxAllowedBytes,
             VistaCacheManager.Listener listener) {
+        long effectiveMax = maxAllowedBytes > 0L ? maxAllowedBytes : Long.MAX_VALUE;
+        boolean speculative = VistaCacheBudget.isSpeculative(effectiveMax, maxBytes);
         String taskKey = VistaCacheManager.cacheKeyFor(clip, tier);
+        String pendingKey = taskKey + (speculative ? ":spec" : ":manual");
         if (!tryRetain()) {
             if (listener != null) {
                 mainHandler.post(() -> listener.onCancelled(clip, tier));
@@ -380,17 +383,14 @@ final class SharedVistaCache {
         RetainedTask rejectedTask = null;
         try {
             synchronized (taskLock) {
-                DownloadTask existing = pendingTasks.get(taskKey);
+                DownloadTask existing = pendingTasks.get(pendingKey);
                 if (existing != null && existing.subscriptions.attach(owner, listener)) {
                     return;
                 }
                 DownloadSubscriptions subs = new DownloadSubscriptions(clip, tier, mainHandler::post);
                 subs.attach(owner, listener);
-                DownloadTask task = new DownloadTask(
-                        taskKey, clip, tier, url,
-                        maxAllowedBytes > 0L ? maxAllowedBytes : Long.MAX_VALUE,
-                        subs);
-                pendingTasks.put(taskKey, task);
+                DownloadTask task = new DownloadTask(taskKey, pendingKey, clip, tier, url, effectiveMax, subs);
+                pendingTasks.put(pendingKey, task);
                 activeTasks.add(task);
                 RetainedTask retained = new RetainedTask(
                         () -> runDownload(task),
@@ -415,8 +415,8 @@ final class SharedVistaCache {
 
     private void removeTaskLocked(DownloadTask task) {
         activeTasks.remove(task);
-        if (pendingTasks.get(task.key) == task) {
-            pendingTasks.remove(task.key);
+        if (pendingTasks.get(task.pendingKey) == task) {
+            pendingTasks.remove(task.pendingKey);
         }
     }
 
@@ -436,12 +436,19 @@ final class SharedVistaCache {
     }
 
     static void checkCapacity(long total, long cached, long maxBytes) {
-        if (total > maxBytes || cached > maxBytes) {
+        if (!VistaCacheBudget.withinPerClipLimit(total, cached, maxBytes)) {
+            throw new VistaCacheManager.CapacityExceededException();
+        }
+    }
+
+    private static void checkSpeculative(long used, long maxBytes, long total, long cached, long reserve) {
+        if (!VistaCacheBudget.hasSpeculativeHeadroom(used, maxBytes, total, cached, reserve)) {
             throw new VistaCacheManager.CapacityExceededException();
         }
     }
 
     private void runDownload(DownloadTask task) {
+        long reserve = VistaCacheBudget.speculativeReserveBytes(CACHE_FRAGMENT_BYTES);
         try {
             if (task.cancelled.get() || Thread.currentThread().isInterrupted()) {
                 task.cancelAll();
@@ -452,22 +459,35 @@ final class SharedVistaCache {
                 task.subscriptions.dispatchCompleted();
                 return;
             }
-            DataSpec dataSpec = new DataSpec.Builder()
-                    .setUri(Uri.parse(task.url))
-                    .setKey(task.key)
-                    .build();
-            CacheDataSource downloadSource = new CacheDataSource.Factory()
-                    .setCache(ready)
-                    .setUpstreamDataSourceFactory(upstreamFactory)
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-                    .createDataSourceForDownloading();
+            boolean speculative = VistaCacheBudget.isSpeculative(task.maxAllowedBytes, maxBytes);
+            if (speculative) {
+                checkSpeculative(ready.getCacheSpace(), maxBytes, C.LENGTH_UNSET, 0L, reserve);
+            }
+            DataSpec dataSpec = new DataSpec.Builder().setUri(Uri.parse(task.url))
+                    .setKey(task.key).setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION).build();
+            SpeculativeCacheSink[] specSink = new SpeculativeCacheSink[1];
+            androidx.media3.datasource.DataSink.Factory sinkFactory = speculative
+                    ? () -> (specSink[0] = new SpeculativeCacheSink(ready, CACHE_FRAGMENT_BYTES, maxBytes, reserve))
+                    : new CacheDataSink.Factory().setCache(ready).setFragmentSize(CACHE_FRAGMENT_BYTES);
+            CacheDataSource downloadSource = new CacheDataSource.Factory().setCache(ready)
+                    .setUpstreamDataSourceFactory(upstreamFactory).setCacheWriteDataSinkFactory(sinkFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR).createDataSourceForDownloading();
             long[] lastProgressAt = new long[] {0L};
             CacheWriter.ProgressListener progress = (total, cached, delta) -> {
                 if (task.cancelled.get()) {
                     return;
                 }
-                long effectiveLimit = Math.min(maxBytes, task.maxAllowedBytes);
-                checkCapacity(total, cached, effectiveLimit);
+                long taskMax = task.maxAllowedBytes;
+                long effectiveLimit = Math.min(maxBytes, taskMax);
+                try {
+                    checkCapacity(total, cached, effectiveLimit);
+                    if (VistaCacheBudget.isSpeculative(taskMax, maxBytes)) {
+                        checkSpeculative(ready.getCacheSpace(), maxBytes, total, cached, reserve);
+                    }
+                } catch (VistaCacheManager.CapacityExceededException ex) {
+                    if (specSink[0] != null) specSink[0].reject();
+                    throw ex;
+                }
                 long now = System.currentTimeMillis();
                 boolean complete = total != C.LENGTH_UNSET && cached >= total;
                 if (complete || now - lastProgressAt[0] >= PROGRESS_THROTTLE_MS) {
@@ -493,6 +513,11 @@ final class SharedVistaCache {
             } else {
                 task.subscriptions.dispatchFailed(
                         new IOException("Downloaded media incomplete or evicted by cache cap"));
+            }
+        } catch (VistaCacheManager.CapacityExceededException ex) {
+            // Never call removeResource(task.key) here: pre-existing or concurrent playback spans share it.
+            if (!task.cancelled.get()) {
+                task.subscriptions.dispatchFailed(ex);
             }
         } catch (InterruptedIOException ex) {
             if (CacheTaskSupport.isCancellationException(
@@ -521,7 +546,7 @@ final class SharedVistaCache {
     }
 
     private static final class DownloadTask {
-        final String key;
+        final String key, pendingKey;
         final VistaClip clip;
         final QualityTier tier;
         final String url;
@@ -530,14 +555,10 @@ final class SharedVistaCache {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         private CacheWriter writer;
 
-        DownloadTask(
-                String key,
-                VistaClip clip,
-                QualityTier tier,
-                String url,
-                long maxAllowedBytes,
-                DownloadSubscriptions subscriptions) {
+        DownloadTask(String key, String pendingKey, VistaClip clip, QualityTier tier,
+                String url, long maxAllowedBytes, DownloadSubscriptions subscriptions) {
             this.key = key;
+            this.pendingKey = pendingKey;
             this.clip = clip;
             this.tier = tier;
             this.url = url;

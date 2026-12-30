@@ -212,7 +212,9 @@ public final class VistaQualityPolicy {
             QualityTier cached = avcOnly
                     ? (isUsable(clip, QualityTier.FHD_AVC, true, cachedTiers)
                             ? QualityTier.FHD_AVC : null)
-                    : findAtOrBelowOrAny(clip, preferred, true, cachedTiers);
+                    : (offlineOnly
+                            ? findAtOrBelowOrAny(clip, preferred, true, cachedTiers)
+                            : findFrom(clip, preferred, true, cachedTiers));
             if (cached != null || offlineOnly) {
                 return cached;
             }

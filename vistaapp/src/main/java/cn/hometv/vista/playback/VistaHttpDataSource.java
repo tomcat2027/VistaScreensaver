@@ -122,7 +122,19 @@ final class VistaHttpDataSource extends BaseDataSource {
         }
 
         String encoding = conn.getContentEncoding();
-        bytesToRead = readLength(code, spec.position, spec.length, parseContentLength(conn), encoding);
+        long contentLength = parseContentLength(conn);
+        if (code == HttpURLConnection.HTTP_PARTIAL) {
+            long rangedLength;
+            try {
+                rangedLength = validatePartialContentRange(
+                        conn.getHeaderField("Content-Range"), spec.position, spec.length, contentLength);
+            } catch (IOException invalidRange) {
+                closeConnectionQuietly();
+                throw invalidRange;
+            }
+            if (contentLength < 0L) contentLength = rangedLength;
+        }
+        bytesToRead = readLength(code, spec.position, spec.length, contentLength, encoding);
         try {
             this.inputStream = conn.getInputStream();
             if ("gzip".equalsIgnoreCase(encoding)) {
@@ -155,6 +167,9 @@ final class VistaHttpDataSource extends BaseDataSource {
         }
         int read = inputStream.read(buffer, offset, length);
         if (read == -1) {
+            if (bytesToRead != C.LENGTH_UNSET && bytesRead < bytesToRead) {
+                throw new EOFException("Unexpected end of stream: read " + bytesRead + " of " + bytesToRead);
+            }
             return C.RESULT_END_OF_INPUT;
         }
         bytesRead += read;
@@ -287,6 +302,64 @@ final class VistaHttpDataSource extends BaseDataSource {
             sb.append(position + length - 1L);
         }
         return sb.toString();
+    }
+
+    private static long parseUnsignedLong(String token, String raw) throws IOException {
+        if (token.isEmpty()) throw new IOException("Invalid Content-Range number: " + raw);
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (c < '0' || c > '9') throw new IOException("Invalid Content-Range number: " + raw);
+        }
+        try {
+            return Long.parseLong(token);
+        } catch (NumberFormatException bad) {
+            throw new IOException("Invalid Content-Range number: " + raw, bad);
+        }
+    }
+
+    static long validatePartialContentRange(
+            String contentRange, long expectedStart, long expectedLength, long contentLength)
+            throws IOException {
+        if (contentRange == null || contentRange.trim().isEmpty()) {
+            throw new IOException("Missing Content-Range on HTTP 206");
+        }
+        String trimmed = contentRange.trim();
+        if (!trimmed.regionMatches(true, 0, "bytes ", 0, 6)) {
+            throw new IOException("Unsupported Content-Range unit: " + trimmed);
+        }
+        int slash = trimmed.indexOf('/', 6);
+        int dash = trimmed.indexOf('-', 6);
+        if (slash < 0 || dash <= 6 || dash >= slash - 1) {
+            throw new IOException("Malformed Content-Range: " + trimmed);
+        }
+        long start = parseUnsignedLong(trimmed.substring(6, dash).trim(), trimmed);
+        long end = parseUnsignedLong(trimmed.substring(dash + 1, slash).trim(), trimmed);
+        String totalToken = trimmed.substring(slash + 1).trim();
+        long total = "*".equals(totalToken) ? C.LENGTH_UNSET : parseUnsignedLong(totalToken, trimmed);
+        if (total != C.LENGTH_UNSET && total <= end) {
+            throw new IOException("Content-Range end exceeds total: " + trimmed);
+        }
+        if (start != expectedStart || end < start || end == Long.MAX_VALUE) {
+            throw new IOException("Content-Range mismatch: expected start=" + expectedStart + " got " + trimmed);
+        }
+        if (end - start >= Long.MAX_VALUE) {
+            throw new IOException("Content-Range length overflow: " + trimmed);
+        }
+        long rangeLength = end - start + 1L;
+        if (expectedLength == C.LENGTH_UNSET && (total == C.LENGTH_UNSET || end != total - 1L)) {
+            throw new IOException("Short or unverifiable HTTP 206 response for open-ended request: " + trimmed);
+        }
+        if (expectedLength != C.LENGTH_UNSET) {
+            long cappedExpected = total == C.LENGTH_UNSET
+                    ? expectedLength : Math.min(expectedLength, total - start);
+            if (rangeLength != cappedExpected) {
+                throw new IOException("Content-Range length " + rangeLength + " != expected " + cappedExpected);
+            }
+        }
+        if (contentLength >= 0L && contentLength != rangeLength) {
+            throw new IOException("Content-Range length " + rangeLength + " != Content-Length " + contentLength);
+        }
+        return rangeLength;
     }
 
     static long readLength(int code, long position, long requested, long contentLength, String encoding) {

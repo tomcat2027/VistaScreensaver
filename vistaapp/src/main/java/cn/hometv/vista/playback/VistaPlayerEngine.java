@@ -212,7 +212,7 @@ public final class VistaPlayerEngine {
             if (released || gen != playGeneration) {
                 return;
             }
-            VistaPlaylistQueue.CacheLookup playableLookup = playableCachedLookup(cachedMap);
+            VistaPlaylistQueue.CacheLookup playableLookup = playableCachedLookup(cachedMap, offlineOnly);
             VistaClip first = queue.selectInitialPreferCached(offlineOnly, playableLookup);
             if (first == null) {
                 notifyUnavailable();
@@ -268,7 +268,7 @@ public final class VistaPlayerEngine {
             if (released || gen != playGeneration) {
                 return;
             }
-            VistaClip next = queue.skip(delta, true, lookupFrom(cachedMap));
+            VistaClip next = queue.skip(delta, true, playableCachedLookup(cachedMap));
             if (next == null) {
                 notifyUnavailable();
             } else {
@@ -465,7 +465,7 @@ public final class VistaPlayerEngine {
             if (released || gen != playGeneration) {
                 return;
             }
-            VistaClip next = queue.selectNext(true, true, lookupFrom(cachedMap));
+            VistaClip next = queue.selectNext(true, true, playableCachedLookup(cachedMap));
             if (next == null) {
                 notifyUnavailable();
             } else {
@@ -475,7 +475,8 @@ public final class VistaPlayerEngine {
     }
 
     private void advanceToFallbackClip(boolean preferCached, Map<String, Set<QualityTier>> cachedMap) {
-        VistaClip next = queue.selectNext(preferCached, settings.offlineOnly(), lookupFrom(cachedMap));
+        VistaClip next = queue.selectNext(preferCached, settings.offlineOnly(),
+                playableCachedLookup(cachedMap, settings.offlineOnly()));
         if (next == null) {
             notifyUnavailable();
             return;
@@ -501,15 +502,25 @@ public final class VistaPlayerEngine {
     }
 
     private VistaPlaylistQueue.CacheLookup playableCachedLookup(Map<String, Set<QualityTier>> map) {
+        return playableCachedLookup(map, true);
+    }
+
+    private VistaPlaylistQueue.CacheLookup playableCachedLookup(Map<String, Set<QualityTier>> map, boolean offlineOnly) {
         DisplayCapabilities caps = currentDisplayCapabilities();
-        QualityMode mode = QualityMode.fromSetting(settings.qualityMode());
+        return playableCachedLookup(policy, QualityMode.fromSetting(settings.qualityMode()),
+                caps.supportsHdr, caps.supportsDolbyVision, caps.supportsHevc10Bit, offlineOnly, codecFailureObserved, map);
+    }
+
+    static VistaPlaylistQueue.CacheLookup playableCachedLookup(
+            VistaQualityPolicy policy, QualityMode mode, boolean supportsHdr, boolean supportsDolbyVision,
+            boolean supportsHevc10Bit, boolean offlineOnly, boolean codecFailureObserved, Map<String, Set<QualityTier>> map) {
         return clip -> {
             Set<QualityTier> cached = tiersFor(map, clip);
             if (cached.isEmpty()) return Collections.emptySet();
-            QualityTier playable = policy.selectSessionTier(clip, mode,
-                    caps.supportsHdr, caps.supportsDolbyVision, caps.supportsHevc10Bit,
-                    true, true, cached, codecFailureObserved);
-            return playable != null ? Collections.singleton(playable) : Collections.emptySet();
+            QualityTier playable = policy.selectSessionTier(clip, mode, supportsHdr, supportsDolbyVision,
+                    supportsHevc10Bit, offlineOnly, true, cached, codecFailureObserved);
+            return (playable == null || (!offlineOnly && !cached.contains(playable)))
+                    ? Collections.emptySet() : Collections.singleton(playable);
         };
     }
 

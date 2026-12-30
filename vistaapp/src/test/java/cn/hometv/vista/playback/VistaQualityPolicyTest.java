@@ -146,6 +146,18 @@ public final class VistaQualityPolicyTest {
                 true,
                 Collections.emptySet());
         assertEquals(QualityTier.UHD_HDR, onlinePreferCachedEmpty);
+
+        // Online FHD_SDR with preferCached=true must NOT jump up to cached UHD_HDR over online FHD_SDR.
+        QualityTier onlineFhdIgnoresHigherCache = policy.selectTier(
+                clip,
+                QualityMode.FHD_SDR,
+                true,
+                false,
+                true,
+                false,
+                true,
+                EnumSet.of(QualityTier.UHD_HDR));
+        assertEquals(QualityTier.FHD_SDR, onlineFhdIgnoresHigherCache);
     }
 
     @Test

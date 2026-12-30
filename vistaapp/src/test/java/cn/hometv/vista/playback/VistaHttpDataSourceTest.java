@@ -60,4 +60,39 @@ public final class VistaHttpDataSourceTest {
         assertEquals(-1, VistaHttpDataSource.readLength(200, 5, -1, 10, "GZip"));
         assertEquals(30, VistaHttpDataSource.readLength(206, 5, 30, 10, "gzip"));
     }
+
+    @Test public void acceptsValidPartialContentRange() throws IOException {
+        assertEquals(950L, VistaHttpDataSource.validatePartialContentRange("bytes 50-999/1000", 50L, -1L, 950L));
+        assertEquals(100L, VistaHttpDataSource.validatePartialContentRange("bytes 50-149/1000", 50L, 100L, 100L));
+        assertEquals(100L, VistaHttpDataSource.validatePartialContentRange("bytes 50-149/*", 50L, 100L, -1L));
+        assertEquals(1L, VistaHttpDataSource.validatePartialContentRange("BYTES 0-0/1", 0L, -1L, 1L));
+        assertEquals(50L, VistaHttpDataSource.validatePartialContentRange("bytes 50-99/100", 50L, 200L, 50L));
+    }
+
+    @Test public void rejectsShortWrongStartSignedOverflowAndMalformedRanges() {
+        assertRangeRejected("bytes 50-149/1000", 50L, -1L, 100L);
+        assertRangeRejected("bytes 50-149/*", 50L, -1L, 100L);
+        assertRangeRejected("bytes 1-9223372036854775807/*", 1L, -1L, -1L);
+        assertRangeRejected("bytes 0-99/1000", 50L, 100L, 100L);
+        assertRangeRejected("bytes 50-149/1000", 50L, 100L, 99L);
+        assertRangeRejected("bytes 50-149/1000", 50L, 120L, 100L);
+        assertRangeRejected("bytes +50-149/1000", 50L, 100L, 100L);
+        assertRangeRejected("bytes 0-9223372036854775807/*", 0L, -1L, -1L);
+        assertRangeRejected("bytes 150-100/1000", 150L, -1L, -1L);
+        assertRangeRejected("bytes 50-149/149", 50L, 100L, 100L);
+        assertRangeRejected("items 50-149/1000", 50L, -1L, -1L);
+        assertRangeRejected("bytes 50-/1000", 50L, -1L, -1L);
+        assertRangeRejected("", 0L, -1L, -1L);
+        assertRangeRejected(null, 0L, -1L, -1L);
+    }
+
+    private static void assertRangeRejected(
+            String header, long expectedStart, long expectedLength, long contentLength) {
+        try {
+            VistaHttpDataSource.validatePartialContentRange(header, expectedStart, expectedLength, contentLength);
+            fail("Expected IOException for Content-Range=" + header);
+        } catch (IOException expected) {
+            // Expected.
+        }
+    }
 }

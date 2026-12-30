@@ -131,6 +131,39 @@ public final class VistaPlaylistQueueTest {
         assertEquals(Collections.singletonList(d1), queue.peekUpcoming("d2", 5));
     }
 
+    @Test
+    public void offlinePreviousSkipsHevcOnlyClipOnAvcDeviceAndAfterCodecFailure() {
+        VistaClip a = clip("a");
+        VistaClip b = clip("b");
+        VistaClip c = clip("c");
+        VistaPlaylistQueue queue = new VistaPlaylistQueue();
+        queue.setClips(Arrays.asList(a, b, c), false);
+        Map<String, Set<QualityTier>> cache = new HashMap<>();
+        cache.put("a", EnumSet.of(QualityTier.FHD_AVC));
+        cache.put("b", EnumSet.of(QualityTier.UHD_HDR, QualityTier.FHD_SDR));
+        cache.put("c", EnumSet.of(QualityTier.FHD_AVC));
+        VistaQualityPolicy policy = new VistaQualityPolicy();
+
+        VistaPlaylistQueue.CacheLookup avcOnly = VistaPlayerEngine.playableCachedLookup(
+                policy, VistaQualityPolicy.QualityMode.AUTO, false, false, false, true, false, cache);
+        assertEquals("a", queue.selectInitial(true, avcOnly).id);
+        assertEquals("c", queue.skip(-1, true, avcOnly).id);
+        assertEquals("a", queue.skip(-1, true, avcOnly).id);
+
+        VistaPlaylistQueue.CacheLookup afterFailure = VistaPlayerEngine.playableCachedLookup(
+                policy, VistaQualityPolicy.QualityMode.UHD_HDR, true, true, true, true, true, cache);
+        assertEquals("c", queue.skip(-1, true, afterFailure).id);
+        assertEquals("a", queue.skip(-1, true, afterFailure).id);
+
+        VistaPlaylistQueue.CacheLookup onlineFhd = VistaPlayerEngine.playableCachedLookup(
+                policy, VistaQualityPolicy.QualityMode.FHD_SDR, true, true, true, false, false, cache);
+        assertTrue(onlineFhd.cachedTiersFor(b).contains(QualityTier.FHD_SDR));
+        Map<String, Set<QualityTier>> uhdOnly = Collections.singletonMap("b", EnumSet.of(QualityTier.UHD_HDR));
+        assertTrue(VistaPlayerEngine.playableCachedLookup(
+                policy, VistaQualityPolicy.QualityMode.FHD_SDR, true, true, true, false, false, uhdOnly)
+                .cachedTiersFor(b).isEmpty());
+    }
+
     private static VistaClip clip(String id) {
         return clip(id, TimeOfDay.ANY);
     }
