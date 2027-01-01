@@ -10,11 +10,11 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.cache.Cache;
 import androidx.media3.datasource.cache.CacheDataSink;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.CacheWriter;
 import androidx.media3.datasource.cache.ContentMetadata;
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
 import androidx.media3.datasource.cache.SimpleCache;
 
 import cn.hometv.vista.data.VistaCatalog;
@@ -41,6 +41,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Process-wide ref-counted {@link SimpleCache} coordinator shared across overlapping managers.
@@ -72,6 +74,12 @@ final class SharedVistaCache {
     private SimpleCache cache;
     private StandaloneDatabaseProvider dbProvider;
     private boolean closed = false;
+    private volatile boolean cacheUnavailable = false;
+    private final Object spaceLock = new Object();
+    private volatile long cachedUsedBytes = 0L;
+    private final AtomicLong cacheRevision = new AtomicLong(0L);
+    private final AtomicInteger inFlightDownloads = new AtomicInteger(0);
+    private final List<Runnable> drainListeners = new ArrayList<>();
 
     private final Object taskLock = new Object();
     private final Set<DownloadTask> activeTasks = new HashSet<>();
@@ -104,10 +112,10 @@ final class SharedVistaCache {
 
     static SharedVistaCache acquire(Context appContext, File dir, long maxBytes) {
         String key;
-        try {
-            key = dir.getCanonicalPath();
-        } catch (IOException ignored) {
-            key = dir.getAbsolutePath();
+        if (dir == null) {
+            key = "default:" + appContext.getPackageName();
+        } else {
+            try { key = dir.getCanonicalPath(); } catch (IOException ignored) { key = dir.getAbsolutePath(); }
         }
         synchronized (SHARED_LOCK) {
             SharedVistaCache existing = SHARED_CACHES.get(key);
@@ -122,8 +130,28 @@ final class SharedVistaCache {
         }
     }
 
-    long maxBytes() {
-        return maxBytes;
+    long maxBytes() { return maxBytes; }
+    boolean isCacheUnavailable() { return cacheUnavailable; }
+    long cachedUsedBytesSnapshot() { return cachedUsedBytes; }
+    long cacheRevision() { return cacheRevision.get(); }
+    boolean hasActiveDownloads() { return inFlightDownloads.get() > 0; }
+    void whenDownloadsDrained(Runnable cb) {
+        if (cb == null) return; boolean idle; synchronized (taskLock) { idle = inFlightDownloads.get() == 0; if (!idle) drainListeners.add(cb); }
+        if (idle) mainHandler.post(cb);
+    }
+    private void notifyDownloadFinished() {
+        List<Runnable> ready = null; synchronized (taskLock) { if (inFlightDownloads.decrementAndGet() == 0 && !drainListeners.isEmpty()) { ready = new ArrayList<>(drainListeners); drainListeners.clear(); } }
+        if (ready != null) for (Runnable r : ready) mainHandler.post(r);
+    }
+    private void recordMutation(long space) { synchronized (spaceLock) { cachedUsedBytes = Math.max(0L, space); cacheRevision.incrementAndGet(); } }
+    long refreshUsedBytes(SimpleCache ready) {
+        if (ready == null) return cachedUsedBytes;
+        long expectedRev = cacheRevision.get();
+        long used = Math.max(0L, ready.getCacheSpace());
+        synchronized (spaceLock) {
+            if (cacheRevision.get() == expectedRev) cachedUsedBytes = used;
+        }
+        return used;
     }
 
     boolean tryRetain() {
@@ -171,32 +199,20 @@ final class SharedVistaCache {
     }
 
     private void finishAsyncRelease(CountDownLatch latch) {
-        try {
-            releaseCacheSync();
-        } finally {
+        try { releaseCacheSync(); } finally {
             latch.countDown();
-            synchronized (SHARED_LOCK) {
-                PENDING_CLOSES.removeIfSame(key, latch);
-            }
+            synchronized (SHARED_LOCK) { PENDING_CLOSES.removeIfSame(key, latch); }
         }
     }
 
     private void releaseCacheSync() {
         synchronized (cacheLock) {
             if (cache != null) {
-                try {
-                    cache.release();
-                } finally {
+                try { cache.release(); } finally {
                     cache = null;
-                    if (dbProvider != null) {
-                        dbProvider.close();
-                        dbProvider = null;
-                    }
+                    if (dbProvider != null) { dbProvider.close(); dbProvider = null; }
                 }
-            } else if (dbProvider != null) {
-                dbProvider.close();
-                dbProvider = null;
-            }
+            } else if (dbProvider != null) { dbProvider.close(); dbProvider = null; }
         }
     }
 
@@ -213,20 +229,29 @@ final class SharedVistaCache {
             if (closed) {
                 throw new IllegalStateException("Vista SimpleCache is already released");
             }
-            if (cache != null) {
-                return cache;
+            if (cache != null) return cache;
+            File dir = cacheDir != null ? cacheDir : VistaCacheManager.candidateCacheDirectory(appContext);
+            if (dir == null || (!dir.exists() && !dir.mkdirs()) || !dir.isDirectory()) {
+                cacheUnavailable = true;
+                throw new IllegalStateException("No writable Vista cache directory");
             }
             StandaloneDatabaseProvider db = new StandaloneDatabaseProvider(appContext);
-            SimpleCache created;
+            SimpleCache created = null;
             try {
-                created = new SimpleCache(
-                        cacheDir, new LeastRecentlyUsedCacheEvictor(maxBytes), db);
-            } catch (RuntimeException | Error ex) {
+                created = new SimpleCache(dir, new TrackingCacheEvictor(maxBytes, this::recordMutation), db);
+                created.checkInitialization();
+            } catch (Cache.CacheException | RuntimeException | Error ex) {
+                cacheUnavailable = true;
+                if (created != null) { try { created.release(); } catch (RuntimeException ignored) {} }
                 db.close();
-                throw ex;
+                if (ex instanceof RuntimeException) throw (RuntimeException) ex;
+                if (ex instanceof Error) throw (Error) ex;
+                throw new IllegalStateException("SimpleCache initialization failed", ex);
             }
             this.dbProvider = db;
             this.cache = created;
+            this.cacheUnavailable = false;
+            refreshUsedBytes(created);
             return created;
         }
     }
@@ -237,12 +262,15 @@ final class SharedVistaCache {
         }
     }
 
-    CacheDataSource createPlaybackDataSource(boolean offlineOnly) throws IOException {
+    DataSource createPlaybackDataSource(boolean offlineOnly) throws IOException {
         SimpleCache ready;
         try {
             ready = awaitCache();
         } catch (RuntimeException ex) {
-            throw new IOException("Unable to open Vista cache", ex);
+            if (offlineOnly) {
+                throw new IOException("Offline cache unavailable", ex);
+            }
+            return upstreamFactory.createDataSource();
         }
         CacheDataSource.Factory factory = new CacheDataSource.Factory().setCache(ready);
         if (offlineOnly) {
@@ -261,65 +289,55 @@ final class SharedVistaCache {
     }
 
     static boolean isCachedIn(SimpleCache target, VistaClip clip, QualityTier tier) {
-        if (target == null || clip == null || tier == null
-                || !VistaCatalog.isAllowedUrl(clip.urlForTier(tier))) {
-            return false;
-        }
+        if (target == null || clip == null || tier == null || !VistaCatalog.isAllowedUrl(clip.urlForTier(tier))) return false;
         try {
             String key = VistaCacheManager.cacheKeyFor(clip, tier);
             long contentLength = ContentMetadata.getContentLength(target.getContentMetadata(key));
             return contentLength > 0L && target.isCached(key, 0L, contentLength);
-        } catch (RuntimeException ignored) {
-            return false;
-        }
+        } catch (RuntimeException ignored) { return false; }
     }
 
     static Set<QualityTier> cachedTiersIn(SimpleCache target, VistaClip clip) {
         EnumSet<QualityTier> result = EnumSet.noneOf(QualityTier.class);
-        if (target == null || clip == null) {
-            return result;
-        }
-        for (QualityTier tier : QualityTier.values()) {
-            if (isCachedIn(target, clip, tier)) {
-                result.add(tier);
-            }
-        }
+        if (target == null || clip == null) return result;
+        for (QualityTier tier : QualityTier.values()) if (isCachedIn(target, clip, tier)) result.add(tier);
         return result;
     }
 
-    void submitQuery(Runnable work, Runnable onReleased) {
+    boolean submitQuery(Runnable work, Runnable onReleased) {
         if (!tryRetain()) {
-            return;
+            return false;
         }
         RetainedTask task = new RetainedTask(work, null, () -> {
             release();
-            mainHandler.post(onReleased);
+            onReleased.run();
         });
         try {
             queryExecutor.execute(task);
+            return true;
         } catch (RejectedExecutionException ignored) {
             task.cancelAndReleaseIfDropped();
+            return false;
         }
     }
 
-    void clearAll() {
-        clearAll(null);
-    }
-
-    void clearAll(Runnable onComplete) {
+    void clearAll(VistaCacheManager.ClearCallback onComplete) {
         if (!tryRetain()) {
+            if (onComplete != null) {
+                mainHandler.post(() -> onComplete.onCompleted(
+                        new VistaCacheManager.ClearResult(false, 0, 0, cachedUsedBytes, null)));
+            }
             return;
         }
-        Runnable work = () -> {
-            try {
-                clearCacheOnWorker();
-            } finally {
-                if (onComplete != null) {
-                    mainHandler.post(onComplete);
-                }
+        final VistaCacheManager.ClearResult[] holder = new VistaCacheManager.ClearResult[1];
+        RetainedTask wipeTask = new RetainedTask(() -> holder[0] = clearCacheOnWorker(), null, () -> {
+            release();
+            if (onComplete != null) {
+                VistaCacheManager.ClearResult res = holder[0] != null ? holder[0]
+                        : new VistaCacheManager.ClearResult(false, 0, 0, cachedUsedBytes, null);
+                mainHandler.post(() -> onComplete.onCompleted(res));
             }
-        };
-        RetainedTask wipeTask = new RetainedTask(work, null, this::release);
+        });
         boolean rejected = false;
         synchronized (taskLock) {
             List<DownloadTask> snapshot = new ArrayList<>(activeTasks);
@@ -341,24 +359,13 @@ final class SharedVistaCache {
 
     void cancelDownloadsForOwner(Object owner) {
         List<DownloadTask> snapshot;
-        synchronized (taskLock) {
-            snapshot = new ArrayList<>(activeTasks);
-        }
+        synchronized (taskLock) { snapshot = new ArrayList<>(activeTasks); }
         for (DownloadTask task : snapshot) {
-            if (task.cancelOwner(owner)) {
-                synchronized (taskLock) {
-                    removeTaskLocked(task);
-                }
-            }
+            if (task.cancelOwner(owner)) synchronized (taskLock) { removeTaskLocked(task); }
         }
     }
 
-    void enqueueDownload(
-            Object owner,
-            VistaClip clip,
-            QualityTier tier,
-            String url,
-            VistaCacheManager.Listener listener) {
+    void enqueueDownload(Object owner, VistaClip clip, QualityTier tier, String url, VistaCacheManager.Listener listener) {
         enqueueDownload(owner, clip, tier, url, Long.MAX_VALUE, listener);
     }
 
@@ -392,10 +399,11 @@ final class SharedVistaCache {
                 DownloadTask task = new DownloadTask(taskKey, pendingKey, clip, tier, url, effectiveMax, subs);
                 pendingTasks.put(pendingKey, task);
                 activeTasks.add(task);
+                inFlightDownloads.incrementAndGet();
                 RetainedTask retained = new RetainedTask(
                         () -> runDownload(task),
                         task::cancelAll,
-                        this::release);
+                        () -> { try { release(); } finally { notifyDownloadFinished(); } });
                 refTransferred = true;
                 try {
                     executor.execute(retained);
@@ -420,31 +428,48 @@ final class SharedVistaCache {
         }
     }
 
-    private void clearCacheOnWorker() {
+    private VistaCacheManager.ClearResult clearCacheOnWorker() {
+        int removed = 0;
+        int failed = 0;
+        Throwable firstError = null;
+        long remaining = cachedUsedBytes;
         try {
             SimpleCache ready = awaitCache();
             List<String> keys = new ArrayList<>(ready.getKeys());
             for (String cacheKey : keys) {
                 if (Thread.currentThread().isInterrupted()) {
+                    failed += Math.max(1, keys.size() - removed - failed);
                     break;
                 }
-                ready.removeResource(cacheKey);
+                try {
+                    ready.removeResource(cacheKey);
+                    if (ready.getKeys().contains(cacheKey)) failed++; else removed++;
+                } catch (RuntimeException ex) {
+                    failed++;
+                    if (firstError == null) firstError = ex;
+                }
             }
-        } catch (RuntimeException ignored) {
-            // Best-effort wipe; remaining spans evict naturally via LRU.
+            long expectedRev = cacheRevision.get();
+            long afterSpace = Math.max(0L, ready.getCacheSpace());
+            boolean keysEmpty = ready.getKeys().isEmpty();
+            remaining = afterSpace;
+            synchronized (spaceLock) {
+                if (cacheRevision.get() == expectedRev) cachedUsedBytes = afterSpace;
+                cacheRevision.incrementAndGet();
+            }
+            boolean verifiedEmpty = failed == 0 && remaining == 0L && keysEmpty;
+            return new VistaCacheManager.ClearResult(verifiedEmpty, removed, failed, remaining, firstError);
+        } catch (RuntimeException ex) {
+            return new VistaCacheManager.ClearResult(false, removed, failed, remaining, ex);
         }
     }
 
     static void checkCapacity(long total, long cached, long maxBytes) {
-        if (!VistaCacheBudget.withinPerClipLimit(total, cached, maxBytes)) {
-            throw new VistaCacheManager.CapacityExceededException();
-        }
+        if (!VistaCacheBudget.withinPerClipLimit(total, cached, maxBytes)) throw new VistaCacheManager.CapacityExceededException();
     }
 
     private static void checkSpeculative(long used, long maxBytes, long total, long cached, long reserve) {
-        if (!VistaCacheBudget.hasSpeculativeHeadroom(used, maxBytes, total, cached, reserve)) {
-            throw new VistaCacheManager.CapacityExceededException();
-        }
+        if (!VistaCacheBudget.hasSpeculativeHeadroom(used, maxBytes, total, cached, reserve)) throw new VistaCacheManager.CapacityExceededException();
     }
 
     private void runDownload(DownloadTask task) {
@@ -508,6 +533,8 @@ final class SharedVistaCache {
             if (task.cancelled.get()) {
                 return;
             }
+            refreshUsedBytes(ready);
+            cacheRevision.incrementAndGet();
             if (isCachedIn(ready, task.clip, task.tier)) {
                 task.subscriptions.dispatchCompleted();
             } else {
@@ -515,6 +542,7 @@ final class SharedVistaCache {
                         new IOException("Downloaded media incomplete or evicted by cache cap"));
             }
         } catch (VistaCacheManager.CapacityExceededException ex) {
+            cacheRevision.incrementAndGet();
             // Never call removeResource(task.key) here: pre-existing or concurrent playback spans share it.
             if (!task.cancelled.get()) {
                 task.subscriptions.dispatchFailed(ex);
@@ -538,18 +566,13 @@ final class SharedVistaCache {
     }
 
     private static void drainDropped(List<Runnable> dropped) {
-        for (Runnable item : dropped) {
-            if (item instanceof RetainedTask) {
-                ((RetainedTask) item).cancelAndReleaseIfDropped();
-            }
-        }
+        for (Runnable item : dropped) if (item instanceof RetainedTask) ((RetainedTask) item).cancelAndReleaseIfDropped();
     }
 
     private static final class DownloadTask {
-        final String key, pendingKey;
+        final String key, pendingKey, url;
         final VistaClip clip;
         final QualityTier tier;
-        final String url;
         final long maxAllowedBytes;
         final DownloadSubscriptions subscriptions;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -557,42 +580,20 @@ final class SharedVistaCache {
 
         DownloadTask(String key, String pendingKey, VistaClip clip, QualityTier tier,
                 String url, long maxAllowedBytes, DownloadSubscriptions subscriptions) {
-            this.key = key;
-            this.pendingKey = pendingKey;
-            this.clip = clip;
-            this.tier = tier;
-            this.url = url;
-            this.maxAllowedBytes = maxAllowedBytes;
+            this.key = key; this.pendingKey = pendingKey; this.clip = clip;
+            this.tier = tier; this.url = url; this.maxAllowedBytes = maxAllowedBytes;
             this.subscriptions = subscriptions;
         }
-
-        synchronized boolean attachWriter(CacheWriter newWriter) {
-            if (cancelled.get()) {
-                newWriter.cancel();
-                return false;
-            }
-            this.writer = newWriter;
-            return true;
+        synchronized boolean attachWriter(CacheWriter w) {
+            if (cancelled.get()) { w.cancel(); return false; }
+            this.writer = w; return true;
         }
-
         boolean cancelOwner(Object owner) {
             boolean empty = subscriptions.detachOwner(owner);
-            if (empty) {
-                cancelWriter();
-            }
+            if (empty) cancelWriter();
             return empty;
         }
-
-        void cancelAll() {
-            subscriptions.cancelAll();
-            cancelWriter();
-        }
-
-        private synchronized void cancelWriter() {
-            cancelled.set(true);
-            if (writer != null) {
-                writer.cancel();
-            }
-        }
+        void cancelAll() { subscriptions.cancelAll(); cancelWriter(); }
+        private synchronized void cancelWriter() { cancelled.set(true); if (writer != null) writer.cancel(); }
     }
 }

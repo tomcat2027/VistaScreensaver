@@ -103,7 +103,9 @@
     <string name="action_clear_cache">清理缓存</string>
     <string name="action_clear_cache_confirm">确认清理？</string>
     <string name="cache_cleared_toast">已清理极境缓存</string>
+    <string name="cache_clear_failed_toast">部分缓存清理失败，请重试</string>
     <string name="cache_cap_too_small">单个视频超过缓存上限，请提高上限或降低画质。</string>
+    <string name="cache_cap_warning_est_toast">预计下载 %1$s 超过上限 %2$s，较早视频可能被自动清理</string>
     <string name="cache_cap_deferred_toast">缓存上限已保存，将在下次重启或空载后生效</string>
     <string name="cache_download_section_title">按分类离线缓存</string>
     <string name="action_download">缓存</string>
@@ -113,6 +115,7 @@
     <string name="download_progress_unknown_fmt">正在缓存 %1$d/%2$d · %3$s</string>
     <string name="download_complete_toast">分类缓存已完成</string>
     <string name="download_partial_toast">缓存结束（%1$d 个失败）</string>
+    <string name="download_evicted_toast">已达缓存上限，%1$d 个较早视频已被自动清理</string>
     <string name="download_cancelled_toast">已取消缓存下载</string>
     <string name="download_already_cached_toast">该分类视频已全部缓存</string>
 

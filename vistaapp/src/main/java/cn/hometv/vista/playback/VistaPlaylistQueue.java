@@ -167,10 +167,27 @@ final class VistaPlaylistQueue {
             return null;
         }
         int base = currentIndex >= 0 ? currentIndex : 0;
-        int start = floorMod(base + delta, clips.size());
+        if (!requireCached || Math.abs(delta) <= 1) {
+            int start = floorMod(base + delta, clips.size());
+            int direction = delta < 0 ? -1 : 1;
+            int index = findNextIndex(start, direction, requireCached, cacheLookup);
+            return selectAt(index);
+        }
+        // Step through eligible cached clips so rapid offline skips don't jump over uncached gaps.
         int direction = delta < 0 ? -1 : 1;
-        int index = findNextIndex(start, direction, requireCached, cacheLookup);
-        return selectAt(index);
+        int steps = Math.abs(delta);
+        int cursor = base;
+        int found = -1;
+        for (int s = 0; s < steps; s++) {
+            int nextStart = floorMod(cursor + direction, clips.size());
+            int candidate = findNextIndex(nextStart, direction, true, cacheLookup);
+            if (candidate < 0) {
+                return null;
+            }
+            found = candidate;
+            cursor = candidate;
+        }
+        return selectAt(found);
     }
 
     /** Picks the next unfailed clip, preferring cached clips first when requested. */

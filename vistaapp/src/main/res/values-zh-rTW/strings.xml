@@ -103,7 +103,9 @@
     <string name="action_clear_cache">清除快取</string>
     <string name="action_clear_cache_confirm">確認清除？</string>
     <string name="cache_cleared_toast">已清除極境快取</string>
+    <string name="cache_clear_failed_toast">部分快取清理失敗，請重試</string>
     <string name="cache_cap_too_small">單部影片超過快取上限，請提高上限或降低畫質。</string>
+    <string name="cache_cap_warning_est_toast">預計下載 %1$s 超過上限 %2$s，較早影片可能被自動清理</string>
     <string name="cache_cap_deferred_toast">快取上限已儲存，將在下次重啟或空載後生效</string>
     <string name="cache_download_section_title">依分類離線快取</string>
     <string name="action_download">快取</string>
@@ -113,6 +115,7 @@
     <string name="download_progress_unknown_fmt">正在快取 %1$d/%2$d · %3$s</string>
     <string name="download_complete_toast">分類快取已完成</string>
     <string name="download_partial_toast">快取結束（%1$d 部失敗）</string>
+    <string name="download_evicted_toast">已達快取上限，%1$d 個較早影片已被自動清理</string>
     <string name="download_cancelled_toast">已取消快取下載</string>
     <string name="download_already_cached_toast">此分類影片已全部快取</string>
 

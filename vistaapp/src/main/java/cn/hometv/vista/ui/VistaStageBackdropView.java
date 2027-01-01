@@ -76,6 +76,23 @@ final class VistaStageBackdropView extends View {
         fadeAnimator.start();
     }
 
+    void clearOutgoingReference() {
+        if (outgoingBitmap != null || fadeAnimator != null) {
+            cancelFade();
+            outgoingBitmap = null;
+            fadeProgress = 1f;
+            invalidate();
+        }
+    }
+
+    void detachIfNot(Bitmap keep) {
+        clearOutgoingReference();
+        if (currentBitmap != null && currentBitmap != keep) {
+            currentBitmap = null;
+            invalidate();
+        }
+    }
+
     void clearReferences() {
         cancelFade();
         currentBitmap = null;

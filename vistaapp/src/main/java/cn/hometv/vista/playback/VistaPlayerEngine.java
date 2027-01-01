@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.SurfaceView;
 
@@ -16,6 +17,7 @@ import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.DecoderCounters;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 
@@ -61,6 +63,8 @@ public final class VistaPlayerEngine {
     private final Listener listener;
     private final VistaQualityPolicy policy = new VistaQualityPolicy();
     private final VistaPlaylistQueue queue = new VistaPlaylistQueue();
+    private final VistaStallMonitor stallMonitor = new VistaStallMonitor();
+    private final VistaCacheCoalescer.PendingOfflineSkip pendingSkip = new VistaCacheCoalescer.PendingOfflineSkip();
     private final VistaWarmupController warmupController;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final long totalRamBytes;
@@ -84,6 +88,22 @@ public final class VistaPlayerEngine {
             handlePlaybackFailure(playGeneration);
         }
     };
+    private final Runnable stallWatchdogTask = new Runnable() {
+        @Override
+        public void run() {
+            if (released || paused || player == null || !stallMonitor.isActive()) return;
+            DecoderCounters counters = player.getVideoDecoderCounters();
+            long frames = counters != null ? counters.renderedOutputBufferCount : 0L;
+            int state = player.getPlaybackState();
+            if (stallMonitor.evaluate(playGeneration, SystemClock.elapsedRealtime(),
+                    state == Player.STATE_BUFFERING, state == Player.STATE_READY && player.isPlaying(),
+                    player.getCurrentPosition(), frames)) {
+                handlePlaybackFailure(playGeneration);
+            } else {
+                mainHandler.postDelayed(this, VistaStallMonitor.POLL_INTERVAL_MS);
+            }
+        }
+    };
 
     private final Player.Listener playerListener = new Player.Listener() {
         @Override
@@ -93,6 +113,7 @@ public final class VistaPlayerEngine {
             }
             awaitingFirstFrame = false;
             cancelFirstFrameTimeout();
+            startStallWatchdog();
             maybeApplySurfaceFrameRate();
             if (!paused && currentClip != null) {
                 warmupController.onFirstFrameRendered(
@@ -191,133 +212,92 @@ public final class VistaPlayerEngine {
     /** Replaces the active playlist with an explicit optional day/night ordering hint. */
     public void setPlaylist(List<VistaClip> clips, boolean shuffle, TimeOfDay preferredTimeOfDay) {
         playGeneration++;
+        pendingSkip.reset();
         warmupController.resetSession();
         queue.setClips(clips, shuffle, preferredTimeOfDay);
     }
 
-    /** Starts playback, preferring the earliest compatible cached clip for instant startup. */
     public void start() {
-        if (released) {
-            return;
-        }
+        if (released) return;
         paused = false;
+        pendingSkip.reset();
         queue.resetFailures();
-        if (queue.isEmpty()) {
-            notifyUnavailable();
-            return;
-        }
+        if (queue.isEmpty()) { notifyUnavailable(); return; }
         final boolean offlineOnly = settings.offlineOnly();
         final int gen = ++playGeneration;
         cacheManager.queryCachedMapAsync(queue.snapshot(), cachedMap -> {
-            if (released || gen != playGeneration) {
-                return;
-            }
+            if (released || gen != playGeneration) return;
             VistaPlaylistQueue.CacheLookup playableLookup = playableCachedLookup(cachedMap, offlineOnly);
             VistaClip first = queue.selectInitialPreferCached(offlineOnly, playableLookup);
-            if (first == null) {
-                notifyUnavailable();
-            } else {
-                boolean preferCached = offlineOnly || !playableLookup.cachedTiersFor(first).isEmpty();
-                startClip(first, preferCached, cachedMap);
-            }
+            if (first == null) notifyUnavailable();
+            else startClip(first, offlineOnly || !playableLookup.cachedTiersFor(first).isEmpty(), cachedMap);
         });
     }
 
-    /** Explicitly plays {@code clip}, resetting per-pass retry tracking. */
     public void playClip(VistaClip clip) {
-        if (released || clip == null) {
-            return;
-        }
+        if (released || clip == null) return;
         paused = false;
+        pendingSkip.reset();
         queue.resetFailures();
         queue.focusClipIfPresent(clip.id);
-        boolean offlineOnly = settings.offlineOnly();
-        if (!offlineOnly) {
-            startClip(clip, false, Collections.emptyMap());
-            return;
-        }
+        if (!settings.offlineOnly()) { startClip(clip, false, Collections.emptyMap()); return; }
         int gen = ++playGeneration;
         cacheManager.queryCachedMapAsync(clipsIncluding(clip), cachedMap -> {
-            if (released || gen != playGeneration) {
-                return;
-            }
-            startClip(clip, true, cachedMap);
+            if (!released && gen == playGeneration) startClip(clip, true, cachedMap);
         });
     }
 
-    /** Skips relative to the current clip with wrap-around ({@code +1} next, {@code -1} prev). */
     public void skip(int delta) {
-        if (released || queue.isEmpty()) {
-            return;
-        }
+        if (released || queue.isEmpty()) return;
         paused = false;
         warmupController.cancelPendingAndActive();
         queue.resetFailures();
-        boolean offlineOnly = settings.offlineOnly();
-        if (!offlineOnly) {
+        if (!settings.offlineOnly()) {
             VistaClip next = queue.skip(delta, false, unused -> Collections.emptySet());
-            if (next == null) {
-                notifyUnavailable();
-            } else {
-                startClip(next, false, Collections.emptyMap());
-            }
+            if (next == null) notifyUnavailable(); else startClip(next, false, Collections.emptyMap());
             return;
         }
+        pendingSkip.accumulate(delta);
         int gen = ++playGeneration;
         cacheManager.queryCachedMapAsync(queue.snapshot(), cachedMap -> {
-            if (released || gen != playGeneration) {
-                return;
-            }
-            VistaClip next = queue.skip(delta, true, playableCachedLookup(cachedMap));
-            if (next == null) {
-                notifyUnavailable();
-            } else {
-                startClip(next, true, cachedMap);
-            }
+            if (released || gen != playGeneration) return;
+            VistaClip next = queue.skip(pendingSkip.consumeDelta(), true, playableCachedLookup(cachedMap));
+            if (next == null) notifyUnavailable(); else startClip(next, true, cachedMap);
         });
     }
 
-    /** Pauses playback and stops the first-frame timeout until {@link #resume()}. */
     public void pause() {
-        if (released) {
-            return;
-        }
+        if (released) return;
         paused = true;
         cancelFirstFrameTimeout();
+        stopStallWatchdog();
         warmupController.cancelPendingAndActive();
-        if (player != null) {
-            player.pause();
-        }
+        if (player != null) player.pause();
     }
 
-    /** Resumes playback and restarts the first-frame timeout if still awaiting a first frame. */
     public void resume() {
-        if (released) {
-            return;
-        }
+        if (released) return;
         paused = false;
         if (player != null) {
             player.play();
-            if (currentClip != null && awaitingFirstFrame) {
-                scheduleFirstFrameTimeout();
-            } else if (currentClip != null) {
+            if (currentClip != null && awaitingFirstFrame) scheduleFirstFrameTimeout();
+            else if (currentClip != null) {
+                startStallWatchdog();
                 warmupController.onFirstFrameRendered(
                         queue.peekUpcoming(currentClip.id, VistaWarmupPolicy.MAX_LOOKAHEAD),
-                        currentDisplayCapabilities(),
-                        codecFailureObserved);
+                        currentDisplayCapabilities(), codecFailureObserved);
             }
         }
     }
 
-    /** Releases the ExoPlayer instance, surface binding, pending callbacks, and owned cache. */
     public void release() {
-        if (released) {
-            return;
-        }
+        if (released) return;
         released = true;
         playGeneration++;
+        pendingSkip.reset();
         awaitingFirstFrame = false;
         cancelFirstFrameTimeout();
+        stopStallWatchdog();
         warmupController.release();
         resetSurfaceFrameRateIfNeeded();
         if (player != null) {
@@ -326,9 +306,7 @@ public final class VistaPlayerEngine {
             player.release();
             player = null;
         }
-        if (ownsCache) {
-            cacheManager.release();
-        }
+        if (ownsCache) cacheManager.release();
     }
 
     public VistaClip currentClip() { return currentClip; }
@@ -364,8 +342,9 @@ public final class VistaPlayerEngine {
         if (released || player == null) {
             return;
         }
-        playGeneration++;
+        playGeneration++; pendingSkip.reset();
         recoveryTriggeredForAttempt = false;
+        stopStallWatchdog();
         warmupController.cancelPendingAndActive();
         String url = clip.urlForTier(tier);
         if (!VistaCatalog.isAllowedUrl(url)) {
@@ -402,18 +381,18 @@ public final class VistaPlayerEngine {
         recoveryTriggeredForAttempt = true;
         awaitingFirstFrame = false;
         cancelFirstFrameTimeout();
-        attemptsForClip++;
+        stopStallWatchdog(); warmupController.cancelPendingAndActive();
+        attemptsForClip++; pendingSkip.reset();
         final int queryGen = ++playGeneration;
         final VistaClip failedClip = currentClip;
         final QualityTier failedTier = currentTier;
         final int attempts = attemptsForClip;
         final boolean offlineOnly = settings.offlineOnly();
 
-        cacheManager.queryCachedMapAsync(clipsIncluding(failedClip), cachedMap -> {
-            if (released || queryGen != playGeneration || currentClip != failedClip) {
-                return;
-            }
-            VistaPlaylistQueue.CacheLookup lookup = lookupFrom(cachedMap);
+        cacheManager.queryCacheSnapshotRequiredAsync(clipsIncluding(failedClip), snapshot -> {
+            if (released || queryGen != playGeneration || currentClip != failedClip) return;
+            Map<String, Set<QualityTier>> cachedMap = snapshot.cachedByClipId;
+            VistaPlaylistQueue.CacheLookup lookup = playableTiersLookup(cachedMap);
             boolean hasCachedAlt = queue.hasCachedAlternative(failedClip, failedTier, lookup);
             FallbackDecision decision = policy.onFailure(failedTier, attempts, hasCachedAlt);
             if (decision.action == FallbackAction.SWITCH_TIER) {
@@ -435,14 +414,15 @@ public final class VistaPlayerEngine {
     private QualityTier selectFallbackTier(
             VistaClip clip, QualityTier current, boolean offlineOnly,
             boolean preferCached, VistaPlaylistQueue.CacheLookup lookup) {
+        DisplayCapabilities caps = currentDisplayCapabilities();
         Set<QualityTier> cached = lookup.cachedTiersFor(clip);
         if (preferCached) {
-            QualityTier cachedLower = policy.nextFallbackTier(clip, current, true, cached);
-            if (cachedLower != null) {
-                return cachedLower;
-            }
+            QualityTier cachedLower = policy.nextFallbackTier(
+                    clip, current, caps.supportsHevc10Bit, codecFailureObserved, true, cached);
+            if (cachedLower != null) return cachedLower;
         }
-        return offlineOnly ? null : policy.nextFallbackTier(clip, current, false, cached);
+        return offlineOnly ? null : policy.nextFallbackTier(
+                clip, current, caps.supportsHevc10Bit, codecFailureObserved, false, cached);
     }
 
     private void advanceAfterCompletion() {
@@ -460,7 +440,8 @@ public final class VistaPlayerEngine {
             }
             return;
         }
-        int gen = ++playGeneration;
+        if (pendingSkip.hasPending()) return;
+        int gen = ++playGeneration; pendingSkip.reset();
         cacheManager.queryCachedMapAsync(queue.snapshot(), cachedMap -> {
             if (released || gen != playGeneration) {
                 return;
@@ -501,6 +482,18 @@ public final class VistaPlayerEngine {
         return all;
     }
 
+    private VistaPlaylistQueue.CacheLookup playableTiersLookup(Map<String, Set<QualityTier>> map) {
+        DisplayCapabilities caps = currentDisplayCapabilities();
+        boolean avcOnly = codecFailureObserved || !caps.supportsHevc10Bit;
+        return clip -> {
+            Set<QualityTier> cached = tiersFor(map, clip);
+            if (cached.isEmpty()) return Collections.emptySet();
+            if (avcOnly) return cached.contains(QualityTier.FHD_AVC)
+                    ? Collections.singleton(QualityTier.FHD_AVC) : Collections.emptySet();
+            return cached;
+        };
+    }
+
     private VistaPlaylistQueue.CacheLookup playableCachedLookup(Map<String, Set<QualityTier>> map) {
         return playableCachedLookup(map, true);
     }
@@ -524,14 +517,8 @@ public final class VistaPlayerEngine {
         };
     }
 
-    private static VistaPlaylistQueue.CacheLookup lookupFrom(Map<String, Set<QualityTier>> map) {
-        return clip -> tiersFor(map, clip);
-    }
-
     private static Set<QualityTier> tiersFor(Map<String, Set<QualityTier>> map, VistaClip clip) {
-        if (map == null || clip == null) {
-            return Collections.emptySet();
-        }
+        if (map == null || clip == null) return Collections.emptySet();
         Set<QualityTier> tiers = map.get(clip.id);
         return tiers != null ? tiers : Collections.emptySet();
     }
@@ -539,6 +526,7 @@ public final class VistaPlayerEngine {
     private void notifyUnavailable() {
         awaitingFirstFrame = false;
         cancelFirstFrameTimeout();
+        stopStallWatchdog();
         if (player != null) {
             player.stop();
         }
@@ -553,6 +541,20 @@ public final class VistaPlayerEngine {
     }
 
     private void cancelFirstFrameTimeout() { mainHandler.removeCallbacks(firstFrameTimeoutTask); }
+
+    private void startStallWatchdog() {
+        if (released || paused || player == null) return;
+        mainHandler.removeCallbacks(stallWatchdogTask);
+        DecoderCounters counters = player.getVideoDecoderCounters();
+        stallMonitor.start(playGeneration, SystemClock.elapsedRealtime(), player.getCurrentPosition(),
+                counters != null ? counters.renderedOutputBufferCount : 0L);
+        mainHandler.postDelayed(stallWatchdogTask, VistaStallMonitor.POLL_INTERVAL_MS);
+    }
+
+    private void stopStallWatchdog() {
+        stallMonitor.stop();
+        mainHandler.removeCallbacks(stallWatchdogTask);
+    }
 
     private void maybeApplySurfaceFrameRate() {
         if (!settings.afrEnabled() || player == null) {

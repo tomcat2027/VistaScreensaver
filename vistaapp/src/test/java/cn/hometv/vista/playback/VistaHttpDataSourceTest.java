@@ -5,6 +5,8 @@ import org.junit.Test;
 import java.io.IOException;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public final class VistaHttpDataSourceTest {
@@ -94,5 +96,86 @@ public final class VistaHttpDataSourceTest {
         } catch (IOException expected) {
             // Expected.
         }
+    }
+
+    @Test public void rangeTrackerRecordsTtlAndBoundsUnrangedPrefixDiscard() throws Exception {
+        long[] now = {1000L};
+        VistaRangeTracker tracker = new VistaRangeTracker(() -> now[0]);
+        String url = "https://sylvan.apple.com/Aerials/clip.mov";
+        tracker.recordIgnoredRange(url);
+        assertTrue(tracker.isRangeLikelyIgnored(url));
+        now[0] += VistaRangeTracker.RANGE_IGNORE_TTL_MS;
+        assertFalse(tracker.isRangeLikelyIgnored(url));
+
+        tracker.recordIgnoredRange(url);
+        tracker.recordPartialSupported(url);
+        assertFalse(tracker.isRangeLikelyIgnored(url));
+
+        // Exceeding MAX_PREFIX_DISCARD_BYTES fails fast with POSITION_OUT_OF_RANGE.
+        try {
+            VistaRangeTracker.validateUnrangedSkip(VistaRangeTracker.MAX_PREFIX_DISCARD_BYTES + 1L);
+            fail("Expected DataSourceException");
+        } catch (androidx.media3.datasource.DataSourceException expected) {
+            assertEquals(androidx.media3.datasource.DataSourceException.POSITION_OUT_OF_RANGE, expected.reason);
+        }
+
+        // Bounded skip succeeds within budget and throws on EOF or timeout.
+        byte[] payload = new byte[1024];
+        VistaRangeTracker.skipWithBudget(new java.io.ByteArrayInputStream(payload), 512L, 1000L, () -> 0L);
+        try {
+            VistaRangeTracker.skipWithBudget(new java.io.ByteArrayInputStream(new byte[10]), 512L, 1000L, () -> 0L);
+            fail("Expected EOFException");
+        } catch (java.io.EOFException expected) {
+            // Expected.
+        }
+        long[] nanos = {0L};
+        try {
+            VistaRangeTracker.skipWithBudget(new java.io.ByteArrayInputStream(payload), 512L, 5L, () -> {
+                nanos[0] += 10_000_000L;
+                return nanos[0];
+            });
+            fail("Expected InterruptedIOException timeout");
+        } catch (java.io.InterruptedIOException expected) {
+            // Expected.
+        }
+    }
+
+    @Test public void skipWithBudgetCatchesSlowFinalReadExceedingDeadline() throws Exception {
+        long[] nanos = {0L};
+        java.io.InputStream slow = new java.io.InputStream() {
+            @Override public int read() {
+                nanos[0] += 20_000_000L;
+                return 0;
+            }
+            @Override public int read(byte[] b, int off, int len) {
+                // Consume all requested bytes while exceeding the 5ms budget.
+                nanos[0] += 20_000_000L;
+                return len;
+            }
+        };
+        try {
+            VistaRangeTracker.skipWithBudget(slow, 128L, 5L, () -> nanos[0]);
+            fail("Expected InterruptedIOException when final read exceeds deadline");
+        } catch (java.io.InterruptedIOException expected) {
+            // Expected.
+        }
+    }
+
+    @Test public void skipWithBudgetUpdatesRemainingReadTimeoutAcrossChunks() throws Exception {
+        long[] nanos = {0L};
+        java.util.List<Integer> timeouts = new java.util.ArrayList<>();
+        java.io.InputStream chunked = new java.io.InputStream() {
+            @Override public int read() {
+                nanos[0] += 2_000_000L;
+                return 0;
+            }
+            @Override public int read(byte[] b, int off, int len) {
+                nanos[0] += 2_000_000L;
+                return Math.min(len, 64);
+            }
+        };
+        VistaRangeTracker.skipWithBudget(chunked, 128L, 10L, () -> nanos[0], timeouts::add);
+        assertEquals(2, timeouts.size());
+        assertTrue(timeouts.get(0) > timeouts.get(1));
     }
 }

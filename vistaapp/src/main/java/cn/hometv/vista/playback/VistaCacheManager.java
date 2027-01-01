@@ -20,12 +20,14 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Per-owner handle onto the shared ref-counted Media3 {@link SimpleCache} coordinator.
@@ -57,11 +59,59 @@ public final class VistaCacheManager {
         void onResolved(Map<String, Set<QualityTier>> cachedByClipId);
     }
 
+    /** Immutable snapshot combining cached tiers and lock-free used-byte count. */
+    public static final class CacheSnapshot {
+        public final Map<String, Set<QualityTier>> cachedByClipId;
+        public final long usedBytes;
+
+        public CacheSnapshot(Map<String, Set<QualityTier>> cachedByClipId, long usedBytes) {
+            Map<String, Set<QualityTier>> copy = new HashMap<>();
+            if (cachedByClipId != null) {
+                for (Map.Entry<String, Set<QualityTier>> entry : cachedByClipId.entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                        copy.put(entry.getKey(), Collections.unmodifiableSet(EnumSet.copyOf(entry.getValue())));
+                    }
+                }
+            }
+            this.cachedByClipId = Collections.unmodifiableMap(copy);
+            this.usedBytes = Math.max(0L, usedBytes);
+        }
+    }
+
+    /** Callback receiving both cached tiers and space snapshot from one worker pass. */
+    public interface CacheSnapshotCallback {
+        void onResolved(CacheSnapshot snapshot);
+    }
+
+    /** Structured outcome for verified asynchronous cache clearing. */
+    public static final class ClearResult {
+        public final boolean succeeded;
+        public final int removedKeys;
+        public final int failedKeys;
+        public final long remainingBytes;
+        public final Throwable error;
+
+        public ClearResult(boolean succeeded, int removedKeys, int failedKeys, long remainingBytes, Throwable error) {
+            this.succeeded = succeeded;
+            this.removedKeys = removedKeys;
+            this.failedKeys = failedKeys;
+            this.remainingBytes = Math.max(0L, remainingBytes);
+            this.error = error;
+        }
+    }
+
+    /** Callback receiving verified outcome of {@link #clear(ClearCallback)}. */
+    public interface ClearCallback {
+        void onCompleted(ClearResult result);
+    }
+
     private final Object instanceLock = new Object();
     private final SharedVistaCache shared;
     private final Object ownerToken = new Object();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean released = new AtomicBoolean(false);
+    private final VistaCacheCoalescer.LatestOnlyQuerySlot querySlot = new VistaCacheCoalescer.LatestOnlyQuerySlot();
+    private final VistaCacheCoalescer.SnapshotCache snapshotCache = new VistaCacheCoalescer.SnapshotCache();
 
     VistaCacheManager(SharedVistaCache shared) {
         this.shared = shared;
@@ -70,13 +120,27 @@ public final class VistaCacheManager {
     public VistaCacheManager(Context context, long maxBytes) {
         Context appContext = Objects.requireNonNull(context, "context").getApplicationContext();
         long safeMaxBytes = maxBytes > 0L ? maxBytes : VistaSettings.DEFAULT_CACHE_CAP_BYTES;
-        File dir = resolveCacheDirectory(appContext);
-        this.shared = SharedVistaCache.acquire(appContext, dir, safeMaxBytes);
+        // Defer filesystem directory resolution and canonicalization to the cache worker thread.
+        this.shared = SharedVistaCache.acquire(appContext, null, safeMaxBytes);
     }
+
+    /** Returns true if the cache directory/index failed to initialize on the worker thread. */
+    public boolean isCacheUnavailable() {
+        return !released.get() && shared.isCacheUnavailable();
+    }
+
+    /** Returns true if any download task on the shared coordinator is still running or cancelling. */
+    public boolean hasActiveDownloads() { return !released.get() && shared.hasActiveDownloads(); }
 
     /** Returns the configured maximum cache capacity in bytes of the active shared cache. */
     public long configuredMaxBytes() {
         return shared.maxBytes();
+    }
+
+    public void whenDownloadsDrained(Runnable callback) {
+        if (callback == null) return;
+        if (released.get()) { mainHandler.post(callback); return; }
+        shared.whenDownloadsDrained(() -> { if (!released.get()) callback.run(); });
     }
 
     /** Returns the deterministic cache key for {@code (clip, tier)}. */
@@ -121,62 +185,158 @@ public final class VistaCacheManager {
 
     /**
      * Resolves completely cached quality tiers for {@code clips} on the shared cache worker
-     * (initializing {@link SimpleCache} off the main thread if needed) and delivers on main thread.
+     * (coalescing superseded requests) and delivers on main thread.
      */
     public void queryCachedMapAsync(List<VistaClip> clips, CachedMapCallback callback) {
         if (callback == null) {
             return;
         }
+        queryCacheSnapshotAsync(clips, snapshot -> callback.onResolved(snapshot.cachedByClipId));
+    }
+
+    /** Resolves cached tiers and used-byte count together in one worker pass (latest-only). */
+    public void queryCacheSnapshotAsync(List<VistaClip> clips, CacheSnapshotCallback callback) {
+        queryCacheSnapshotAsync(clips, callback, null);
+    }
+
+    /**
+     * Latest-only snapshot query guaranteeing {@code onSuperseded} runs on the main thread when a
+     * pending query is replaced so caller barriers (e.g. {@code CacheQueries}) never deadlock.
+     */
+    public void queryCacheSnapshotAsync(
+            List<VistaClip> clips, CacheSnapshotCallback callback, Runnable onSuperseded) {
+        if (callback == null) {
+            if (onSuperseded != null) mainHandler.post(onSuperseded);
+            return;
+        }
+        if (released.get()) {
+            return;
+        }
         List<VistaClip> snapshot = clips != null ? new ArrayList<>(clips) : Collections.emptyList();
+        Runnable supersededMain = onSuperseded == null ? null : () -> {
+            if (!released.get()) mainHandler.post(onSuperseded);
+        };
+        final CacheSnapshot[] holder = new CacheSnapshot[1];
+        final Runnable[] runner = new Runnable[1];
+        runner[0] = () -> submitCoalesced(snapshot, holder, callback, supersededMain);
+        Runnable start = querySlot.submit(runner[0], supersededMain);
+        if (start != null) {
+            start.run();
+        }
+    }
+
+    /** Uncoalesced mandatory query (for post-download reconciliation / post-clear refresh). */
+    public boolean queryCacheSnapshotRequiredAsync(List<VistaClip> clips, CacheSnapshotCallback callback) {
+        if (callback == null) {
+            return false;
+        }
+        List<VistaClip> snapshot = clips != null ? new ArrayList<>(clips) : Collections.emptyList();
+        CacheSnapshot[] holder = new CacheSnapshot[1];
         synchronized (instanceLock) {
             if (released.get()) {
-                return;
+                return false;
             }
-            Map<String, Set<QualityTier>> resolved = new HashMap<>();
-            shared.submitQuery(() -> {
-                if (released.get()) {
-                    return;
-                }
-                try {
-                    SimpleCache ready = shared.awaitCache();
-                    for (VistaClip clip : snapshot) {
-                        if (released.get()) {
-                            return;
-                        }
-                        if (clip != null) {
-                            Set<QualityTier> tiers = SharedVistaCache.cachedTiersIn(ready, clip);
-                            if (!tiers.isEmpty()) {
-                                resolved.put(clip.id, tiers);
-                            }
-                        }
-                    }
-                } catch (RuntimeException ignored) {
-                    // Fail open to empty cache map so playback falls back gracefully.
-                }
-            }, () -> {
-                if (!released.get()) {
-                    callback.onResolved(resolved);
-                }
+            return shared.submitQuery(() -> holder[0] = scanSnapshotOnWorker(snapshot), () -> {
+                CacheSnapshot res = holder[0] != null ? holder[0] : new CacheSnapshot(Collections.emptyMap(), usedBytes());
+                mainHandler.post(() -> {
+                    if (!released.get()) callback.onResolved(res);
+                });
             });
         }
     }
 
+    private void submitCoalesced(
+            List<VistaClip> snapshot,
+            CacheSnapshot[] holder,
+            CacheSnapshotCallback callback,
+            Runnable supersededMain) {
+        synchronized (instanceLock) {
+            if (released.get()) {
+                querySlot.clearPending();
+                querySlot.finishAndTakePending();
+                return;
+            }
+            boolean queued = shared.submitQuery(() -> holder[0] = scanSnapshotOnWorker(snapshot), () -> {
+                // Deliver callback strictly AFTER SharedVistaCache.release() drops worker refcount.
+                CacheSnapshot res = holder[0] != null ? holder[0] : new CacheSnapshot(Collections.emptyMap(), usedBytes());
+                mainHandler.post(() -> {
+                    if (!released.get()) callback.onResolved(res);
+                });
+                Runnable next = querySlot.finishAndTakePending();
+                if (next != null) {
+                    next.run();
+                }
+            });
+            if (!queued) {
+                if (supersededMain != null) supersededMain.run();
+                querySlot.clearPending();
+                querySlot.finishAndTakePending();
+            }
+        }
+    }
+
+    private CacheSnapshot scanSnapshotOnWorker(List<VistaClip> snapshot) {
+        if (released.get()) {
+            return new CacheSnapshot(Collections.emptyMap(), 0L);
+        }
+        List<String> signature = new ArrayList<>(snapshot.size());
+        for (VistaClip clip : snapshot) {
+            if (clip != null) signature.add(clip.id);
+        }
+        Map<String, Set<QualityTier>> resolved = new HashMap<>();
+        long used = shared.cachedUsedBytesSnapshot();
+        try {
+            SimpleCache ready = shared.awaitCache();
+            long revBefore = shared.cacheRevision();
+            Map<String, Set<QualityTier>> cached = snapshotCache.getIfCurrent(revBefore, signature);
+            if (cached != null) {
+                resolved.putAll(cached);
+                used = shared.refreshUsedBytes(ready);
+                if (shared.cacheRevision() == revBefore) {
+                    return new CacheSnapshot(resolved, used);
+                }
+            }
+            boolean consistent = false;
+            long stableRev = revBefore;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                revBefore = shared.cacheRevision();
+                resolved.clear();
+                for (VistaClip clip : snapshot) {
+                    if (released.get()) return new CacheSnapshot(Collections.emptyMap(), used);
+                    if (clip != null) {
+                        Set<QualityTier> tiers = SharedVistaCache.cachedTiersIn(ready, clip);
+                        if (!tiers.isEmpty()) resolved.put(clip.id, tiers);
+                    }
+                }
+                used = shared.refreshUsedBytes(ready);
+                if (shared.cacheRevision() == revBefore) {
+                    consistent = true;
+                    stableRev = revBefore;
+                    break;
+                }
+            }
+            if (consistent && !signature.isEmpty()) {
+                snapshotCache.put(stableRev, signature, resolved, used);
+                return new CacheSnapshot(resolved, used);
+            }
+            // Fall back to the last complete versioned snapshot for this key signature.
+            Map<String, Set<QualityTier>> last = snapshotCache.getIfCurrent(snapshotCache.lastRevision(), signature);
+            if (last != null) {
+                return new CacheSnapshot(last, snapshotCache.lastUsedBytes());
+            }
+            return new CacheSnapshot(Collections.emptyMap(), shared.cachedUsedBytesSnapshot());
+        } catch (RuntimeException ignored) {
+            // Fail open to empty cache map so playback falls back gracefully.
+        }
+        return new CacheSnapshot(resolved, used);
+    }
+
     /**
-     * Non-blocking read of total cached bytes. Returns 0 before the cache initializes off-main.
+     * Lock-free read of the last worker-refreshed cached byte count. Never contends with
+     * {@link SimpleCache} commits on the main thread.
      */
     public long usedBytes() {
-        if (released.get()) {
-            return 0L;
-        }
-        SimpleCache ready = shared.cacheIfReady();
-        if (ready == null) {
-            return 0L;
-        }
-        try {
-            return Math.max(0L, ready.getCacheSpace());
-        } catch (RuntimeException ignored) {
-            return 0L;
-        }
+        return released.get() ? 0L : shared.cachedUsedBytesSnapshot();
     }
 
     /**
@@ -184,7 +344,7 @@ public final class VistaCacheManager {
      * on the shared worker thread.
      */
     public void clear() {
-        clear(null);
+        clear((ClearCallback) null);
     }
 
     /**
@@ -192,13 +352,21 @@ public final class VistaCacheManager {
      * on the shared worker thread, and posts {@code onComplete} on the main thread afterwards.
      */
     public void clear(Runnable onComplete) {
+        clear(onComplete == null ? null : result -> onComplete.run());
+    }
+
+    /**
+     * Cancels active downloads, removes snapshot entries on the worker thread, and reports a
+     * verified {@link ClearResult} on the main thread.
+     */
+    public void clear(ClearCallback callback) {
         synchronized (instanceLock) {
             if (released.get()) {
                 return;
             }
-            Runnable wrapped = onComplete == null ? null : () -> {
+            ClearCallback wrapped = callback == null ? null : result -> {
                 if (!released.get()) {
-                    onComplete.run();
+                    callback.onCompleted(result);
                 }
             };
             shared.clearAll(wrapped);
@@ -261,6 +429,7 @@ public final class VistaCacheManager {
             if (!released.compareAndSet(false, true)) {
                 return;
             }
+            querySlot.clearPending();
             shared.cancelDownloadsForOwner(ownerToken);
             shared.release();
         }
@@ -277,19 +446,12 @@ public final class VistaCacheManager {
         });
     }
 
-    private static File resolveCacheDirectory(Context appContext) {
+    static File candidateCacheDirectory(Context appContext) {
         File base = appContext.getCacheDir();
         if (base == null) {
             base = appContext.getExternalFilesDir(null);
         }
-        if (base == null) {
-            throw new IllegalStateException("No app-private cache directory available");
-        }
-        File dir = new File(base, CACHE_DIR_NAME);
-        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
-            throw new IllegalStateException("Unable to create cache directory: " + dir);
-        }
-        return dir;
+        return base != null ? new File(base, CACHE_DIR_NAME) : null;
     }
 
     interface PlaybackSourceFactory {

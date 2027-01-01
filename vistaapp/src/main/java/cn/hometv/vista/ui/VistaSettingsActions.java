@@ -15,7 +15,9 @@ import cn.hometv.vista.playback.VistaCacheManager;
 import cn.hometv.vista.playback.VistaQualityPolicy.QualityMode;
 import cn.hometv.vista.ui.VistaSettingsLogic.DownloadItem;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -38,11 +40,14 @@ final class VistaSettingsActions {
 
         void onClipCached(VistaClip clip, QualityTier tier, long usedBytes);
 
-        void onFinished(VistaCategory category, int failedCount, boolean capExceeded);
+        void onFinished(VistaCategory category, int failedCount, boolean capExceeded, int evictedCount);
 
         void onCancelled(VistaCategory category, boolean userInitiated);
 
         void onAlreadyCached(VistaCategory category);
+
+        default void onCapacityWarning(VistaCategory category, long estimatedBytes, long capBytes) {
+        }
     }
 
     /** Main-thread barrier. Query callbacks arrive only after the worker drops its retain. */
@@ -85,13 +90,23 @@ final class VistaSettingsActions {
     private boolean released = false;
 
     private VistaCategory activeCategory;
+    private boolean reconciling = false;
     private List<DownloadItem> activeQueue = Collections.emptyList();
     private int activeIndex = 0;
     private boolean capExceeded;
     private int failedCount = 0;
+    private final Set<String> failedClipIds = new HashSet<>();
+    private List<DownloadItem> activePlanItems = Collections.emptyList();
+    private List<VistaClip> activeCategoryClips = Collections.emptyList();
     private int downloadGeneration = 0;
     private long lastCachedBytes = 0L;
     private long lastTotalBytes = -1L;
+    private long pendingCapBytes = -1L;
+    private int pendingCapGeneration = 0;
+    private List<VistaClip> pendingCapClips = Collections.emptyList();
+    private CacheSnapshotCallback pendingCapCallback;
+    private CacheSnapshotCallback lastSnapshotCallback;
+    private List<VistaClip> lastSnapshotClips = Collections.emptyList();
 
     VistaSettingsActions(Context context, long cacheCapBytes) {
         this.appContext = Objects.requireNonNull(context, "context").getApplicationContext();
@@ -102,11 +117,15 @@ final class VistaSettingsActions {
         if (released || callback == null) {
             return;
         }
+        lastSnapshotClips = clips != null ? new ArrayList<>(clips) : Collections.emptyList();
+        lastSnapshotCallback = callback;
         int ticket = queries.begin();
-        cacheManager.queryCachedMapAsync(clips, cachedMap -> {
+        cacheManager.queryCacheSnapshotAsync(clips, snapshot -> {
             if (!released && queries.finish(ticket)) {
-                callback.onSnapshot(cachedMap, cacheManager.usedBytes());
+                callback.onSnapshot(snapshot.cachedByClipId, snapshot.usedBytes);
             }
+        }, () -> {
+            if (!released) queries.finish(ticket);
         });
     }
 
@@ -116,11 +135,29 @@ final class VistaSettingsActions {
      */
     boolean updateCacheCap(
             long newCapBytes, List<VistaClip> clips, CacheSnapshotCallback callback) {
-        if (released || activeCategory != null) {
+        if (released) {
             return false;
         }
+        final int capGen = ++pendingCapGeneration;
+        if (activeCategory != null || reconciling || cacheManager.hasActiveDownloads()) {
+            pendingCapBytes = newCapBytes;
+            pendingCapClips = clips != null ? new ArrayList<>(clips) : Collections.emptyList();
+            pendingCapCallback = callback;
+            cacheManager.whenDownloadsDrained(this::applyPendingCacheCapIfIdle);
+            return false;
+        }
+        pendingCapBytes = -1L;
+        pendingCapClips = Collections.emptyList();
+        pendingCapCallback = null;
         queries.switchWhenIdle(() -> {
-            if (released || activeCategory != null) {
+            if (released || capGen != pendingCapGeneration) {
+                return;
+            }
+            if (activeCategory != null || reconciling || cacheManager.hasActiveDownloads()) {
+                pendingCapBytes = newCapBytes;
+                pendingCapClips = clips != null ? new ArrayList<>(clips) : Collections.emptyList();
+                pendingCapCallback = callback;
+                cacheManager.whenDownloadsDrained(this::applyPendingCacheCapIfIdle);
                 return;
             }
             cacheManager.release();
@@ -130,22 +167,51 @@ final class VistaSettingsActions {
         return cacheManager.configuredMaxBytes() == newCapBytes;
     }
 
+    private boolean applyPendingCacheCapIfIdle() {
+        if (released || pendingCapBytes <= 0L || activeCategory != null || reconciling
+                || cacheManager.hasActiveDownloads()) {
+            return false;
+        }
+        long cap = pendingCapBytes;
+        List<VistaClip> clips = pendingCapClips;
+        CacheSnapshotCallback cb = pendingCapCallback;
+        pendingCapBytes = -1L;
+        pendingCapClips = Collections.emptyList();
+        pendingCapCallback = null;
+        updateCacheCap(cap, clips, cb);
+        return true;
+    }
+
     long activeCacheCapBytes() {
         return released ? 0L : cacheManager.configuredMaxBytes();
     }
 
-    void clearCache(List<VistaClip> clips, CacheSnapshotCallback callback) {
+    void clearCache(
+            List<VistaClip> clips,
+            VistaCacheManager.ClearCallback clearCallback,
+            CacheSnapshotCallback snapshotCallback) {
         if (released) {
             return;
         }
         downloadGeneration++;
         activeCategory = null;
         activeQueue = Collections.emptyList();
+        activePlanItems = Collections.emptyList();
+        activeCategoryClips = Collections.emptyList();
         activeIndex = 0;
         failedCount = 0;
-        cacheManager.clear(() -> {
-            if (!released) {
-                queryCacheAsync(clips, callback);
+        failedClipIds.clear();
+        int ticket = queries.begin();
+        cacheManager.clear(result -> {
+            if (released) {
+                return;
+            }
+            queries.finish(ticket);
+            if (clearCallback != null) {
+                clearCallback.onCompleted(result);
+            }
+            if (!applyPendingCacheCapIfIdle()) {
+                queryCacheAsync(clips, snapshotCallback);
             }
         });
     }
@@ -176,6 +242,10 @@ final class VistaSettingsActions {
                 listener.onCancelled(previousCategory, false);
             }
         }
+        List<DownloadItem> fullCategoryTargets = VistaSettingsLogic.buildCategoryDownloadQueue(
+                allClips, category, mode, supportsHdr, supportsDv, supportsHevc10Bit, Collections.emptyMap());
+        VistaSettingsLogic.CategoryDownloadPlan plan =
+                VistaSettingsLogic.planCategoryDownload(fullCategoryTargets, cacheManager.configuredMaxBytes());
         List<DownloadItem> queue = VistaSettingsLogic.buildCategoryDownloadQueue(
                 allClips, category, mode, supportsHdr, supportsDv, supportsHevc10Bit, cachedMap);
         if (queue.isEmpty()) {
@@ -184,11 +254,20 @@ final class VistaSettingsActions {
             }
             return;
         }
+        if (plan.exceedsCap && listener != null) {
+            listener.onCapacityWarning(category, plan.totalEstimatedBytes, cacheManager.configuredMaxBytes());
+        }
         capExceeded = false;
         activeCategory = category;
         activeQueue = queue;
+        activePlanItems = plan.items;
+        activeCategoryClips = new ArrayList<>();
+        for (DownloadItem item : plan.items) {
+            activeCategoryClips.add(item.clip);
+        }
         activeIndex = 0;
         failedCount = 0;
+        failedClipIds.clear();
         lastCachedBytes = 0L;
         lastTotalBytes = -1L;
         final int gen = ++downloadGeneration;
@@ -199,12 +278,21 @@ final class VistaSettingsActions {
         downloadGeneration++;
         activeCategory = null;
         activeQueue = Collections.emptyList();
+        activePlanItems = Collections.emptyList();
+        activeCategoryClips = Collections.emptyList();
         activeIndex = 0;
         failedCount = 0;
+        failedClipIds.clear();
         lastCachedBytes = 0L;
         lastTotalBytes = -1L;
         if (!released) {
             cacheManager.cancelDownloads();
+            cacheManager.whenDownloadsDrained(() -> {
+                if (released) return;
+                if (!applyPendingCacheCapIfIdle() && lastSnapshotCallback != null) {
+                    queryCacheAsync(lastSnapshotClips, lastSnapshotCallback);
+                }
+            });
         }
     }
 
@@ -258,14 +346,42 @@ final class VistaSettingsActions {
             return;
         }
         if (activeIndex >= activeQueue.size()) {
-            VistaCategory finishedCat = activeCategory;
-            int failures = failedCount;
+            final VistaCategory finishedCat = activeCategory;
+            final List<DownloadItem> fullTargets = new ArrayList<>(activePlanItems);
+            final List<VistaClip> verifyClips = new ArrayList<>(activeCategoryClips);
+            final Set<String> failedIds = new HashSet<>(failedClipIds);
+            final boolean hitCap = capExceeded;
             activeCategory = null;
             activeQueue = Collections.emptyList();
+            activePlanItems = Collections.emptyList();
+            activeCategoryClips = Collections.emptyList();
             activeIndex = 0;
             failedCount = 0;
+            failedClipIds.clear();
             if (listener != null) {
-                listener.onFinished(finishedCat, failures, capExceeded);
+                reconciling = true;
+                int ticket = queries.begin();
+                boolean queued = cacheManager.queryCacheSnapshotRequiredAsync(verifyClips, snap -> {
+                    if (released) {
+                        return;
+                    }
+                    reconciling = false;
+                    queries.finish(ticket);
+                    if (gen != downloadGeneration) {
+                        applyPendingCacheCapIfIdle();
+                        return;
+                    }
+                    VistaSettingsLogic.CategoryReconcileResult rec =
+                            VistaSettingsLogic.reconcileCategoryDownload(
+                                    fullTargets, failedIds, hitCap, snap.cachedByClipId);
+                    listener.onFinished(finishedCat, rec.failedCount, rec.capExceeded, rec.evictedCount);
+                    applyPendingCacheCapIfIdle();
+                });
+                if (!queued) {
+                    reconciling = false;
+                    queries.finish(ticket);
+                    applyPendingCacheCapIfIdle();
+                }
             }
             return;
         }
@@ -310,6 +426,7 @@ final class VistaSettingsActions {
                 }
                 capExceeded |= error instanceof VistaCacheManager.CapacityExceededException;
                 failedCount++;
+                failedClipIds.add(item.clip.id);
                 activeIndex++;
                 enqueueNext(gen, listener);
             }

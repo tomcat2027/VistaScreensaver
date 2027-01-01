@@ -11,7 +11,9 @@ import cn.hometv.vista.data.VistaCategory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.EnumMap;
+import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -32,10 +34,11 @@ final class VistaBackdropLoader {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean released = new AtomicBoolean(false);
     private final Map<VistaCategory, Bitmap> cache = new EnumMap<>(VistaCategory.class);
-    private final Map<VistaCategory, Boolean> inFlight = new EnumMap<>(VistaCategory.class);
+    private final Map<VistaCategory, Integer> inFlightGen = new EnumMap<>(VistaCategory.class);
     private final Object lock = new Object();
     private ExecutorService executor;
     private int pendingTasks = 0;
+    private int trimGeneration = 0;
 
     VistaBackdropLoader(AssetManager assets) {
         this.assets = assets;
@@ -71,16 +74,17 @@ final class VistaBackdropLoader {
             }
             return;
         }
-        if (Boolean.TRUE.equals(inFlight.get(category))) {
+        if (inFlightGen.containsKey(category)) {
             return;
         }
-        inFlight.put(category, Boolean.TRUE);
+        final int taskGen;
         String path = assetPathFor(category);
         synchronized (lock) {
             if (released.get()) {
-                inFlight.remove(category);
                 return;
             }
+            taskGen = trimGeneration;
+            inFlightGen.put(category, taskGen);
             if (executor == null || executor.isShutdown()) {
                 executor = Executors.newSingleThreadExecutor(r -> {
                     Thread t = new Thread(r, "vista-backdrops");
@@ -90,38 +94,52 @@ final class VistaBackdropLoader {
             }
             pendingTasks++;
             try {
-                executor.execute(() -> runDecode(category, path, callback));
+                executor.execute(() -> runDecode(category, path, taskGen, callback));
             } catch (RejectedExecutionException ignored) {
                 pendingTasks = Math.max(0, pendingTasks - 1);
-                inFlight.remove(category);
+                inFlightGen.remove(category);
             }
         }
     }
 
-    private void runDecode(VistaCategory category, String path, Callback callback) {
+    private void runDecode(VistaCategory category, String path, int taskGen, Callback callback) {
         Bitmap decoded = null;
+        boolean stale;
+        synchronized (lock) {
+            stale = released.get() || taskGen != trimGeneration;
+        }
         try {
-            if (!released.get() && !Thread.currentThread().isInterrupted()) {
+            if (!stale && !Thread.currentThread().isInterrupted()) {
                 decoded = decodeQuietly(path);
             }
         } finally {
             synchronized (lock) {
-                pendingTasks = Math.max(0, pendingTasks - 1);
-                if (pendingTasks == 0 && executor != null) {
-                    executor.shutdown();
-                    executor = null;
+                if (taskGen == trimGeneration) {
+                    pendingTasks = Math.max(0, pendingTasks - 1);
+                    if (pendingTasks == 0 && executor != null) {
+                        executor.shutdown();
+                        executor = null;
+                    }
                 }
             }
         }
         final Bitmap result = decoded;
         mainHandler.post(() -> {
-            inFlight.remove(category);
-            if (released.get()) {
+            Integer activeGen = inFlightGen.get(category);
+            boolean current;
+            synchronized (lock) {
+                current = !released.get() && activeGen != null && activeGen == taskGen && taskGen == trimGeneration;
+            }
+            if (!current) {
+                if (activeGen != null && activeGen == taskGen) {
+                    inFlightGen.remove(category);
+                }
                 if (result != null && !result.isRecycled()) {
                     result.recycle();
                 }
                 return;
             }
+            inFlightGen.remove(category);
             if (result != null) {
                 cache.put(category, result);
             }
@@ -131,12 +149,45 @@ final class VistaBackdropLoader {
         });
     }
 
+    /**
+     * Releases cached bitmaps outside {@code keepCategories} and invalidates in-flight decodes for
+     * trimmed categories. Callers must detach view references before invoking this method.
+     */
+    void trimUnused(Set<VistaCategory> keepCategories) {
+        if (released.get()) {
+            return;
+        }
+        synchronized (lock) {
+            trimGeneration++;
+            pendingTasks = 0;
+            if (executor != null) {
+                executor.shutdownNow();
+                executor = null;
+            }
+        }
+        mainHandler.removeCallbacksAndMessages(null);
+        inFlightGen.clear();
+        Iterator<Map.Entry<VistaCategory, Bitmap>> it = cache.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<VistaCategory, Bitmap> entry = it.next();
+            if (keepCategories != null && keepCategories.contains(entry.getKey())) {
+                continue;
+            }
+            Bitmap bm = entry.getValue();
+            if (bm != null && !bm.isRecycled()) {
+                bm.recycle();
+            }
+            it.remove();
+        }
+    }
+
     void release() {
         if (!released.compareAndSet(false, true)) {
             return;
         }
         mainHandler.removeCallbacksAndMessages(null);
         synchronized (lock) {
+            trimGeneration++;
             pendingTasks = 0;
             if (executor != null) {
                 executor.shutdownNow();
@@ -149,7 +200,7 @@ final class VistaBackdropLoader {
             }
         }
         cache.clear();
-        inFlight.clear();
+        inFlightGen.clear();
     }
 
     private Bitmap decodeQuietly(String path) {

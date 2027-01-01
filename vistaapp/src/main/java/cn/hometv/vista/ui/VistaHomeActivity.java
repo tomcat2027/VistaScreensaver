@@ -26,6 +26,7 @@ import cn.hometv.vista.data.VistaSettings;
 import cn.hometv.vista.playback.VistaPlaybackProfile;
 import cn.hometv.vista.playback.VistaPlaybackProfile.DisplayCapabilities;
 import cn.hometv.vista.playback.VistaQualityPolicy.QualityMode;
+import cn.hometv.vista.ui.VistaHomePresenter.HomePresentationSnapshot;
 import cn.hometv.vista.ui.VistaSettingsLogic.CategoryStats;
 import cn.hometv.vista.ui.VistaSettingsLogic.Section;
 
@@ -72,6 +73,11 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
     private boolean skipNextResumeRefresh = false;
     private Map<String, Set<QualityTier>> cachedByClipId = new HashMap<>();
     private long usedCacheBytes = 0L;
+    private boolean backdropsTrimmed = false;
+    private boolean resumed = false;
+    private HomePresentationSnapshot currentSnapshot =
+            VistaHomePresenter.build(Collections.emptyList(), Collections.emptySet(), false,
+                    QualityMode.AUTO, false, false, true, Collections.emptyMap());
     private boolean clearConfirmPending = false;
     private Toast activeToast;
 
@@ -82,51 +88,33 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
 
     private final VistaSettingsActions.DownloadListener downloadListener =
             new VistaSettingsActions.DownloadListener() {
-                @Override
-                public void onProgress(
-                        VistaCategory category, int item, int total,
-                        long cachedBytes, long totalBytes) {
-                    if (!isInactive()) refreshCategoryDownloadRow(category);
+                @Override public void onProgress(VistaCategory c, int i, int t, long cb, long tb) {
+                    if (!isInactive()) refreshCategoryDownloadRow(c);
                 }
-
-                @Override
-                public void onClipCached(VistaClip clip, QualityTier tier, long usedBytes) {
+                @Override public void onClipCached(VistaClip clip, QualityTier tier, long usedBytes) {
                     if (isInactive()) return;
-                    Set<QualityTier> set = cachedByClipId.get(clip.id);
-                    if (set == null) {
-                        set = EnumSet.noneOf(QualityTier.class);
-                        cachedByClipId.put(clip.id, set);
-                    }
-                    set.add(tier);
+                    cachedByClipId.computeIfAbsent(clip.id, k -> EnumSet.noneOf(QualityTier.class)).add(tier);
                     usedCacheBytes = usedBytes;
                     refreshDynamicViews();
                 }
-
-                @Override
-                public void onFinished(VistaCategory category, int failedCount, boolean capExceeded) {
+                @Override public void onFinished(VistaCategory c, int failed, boolean cap, int evicted) {
                     if (isInactive()) return;
                     refreshCacheSnapshot();
-                    if (capExceeded) {
-                        showToast(getString(R.string.cache_cap_too_small));
-                        return;
-                    }
-                    showToast(failedCount == 0
-                            ? getString(R.string.download_complete_toast)
-                            : getString(R.string.download_partial_toast, failedCount));
+                    if (evicted > 0) showToast(getString(R.string.download_evicted_toast, evicted));
+                    else if (cap) showToast(getString(R.string.cache_cap_too_small));
+                    else showToast(failed == 0 ? getString(R.string.download_complete_toast)
+                            : getString(R.string.download_partial_toast, failed));
                 }
-
-                @Override
-                public void onCancelled(VistaCategory category, boolean userInitiated) {
+                @Override public void onCancelled(VistaCategory c, boolean userInitiated) {
                     if (isInactive()) return;
-                    refreshCategoryDownloadRow(category);
-                    if (userInitiated) {
-                        refreshCacheSnapshot();
-                        showToast(getString(R.string.download_cancelled_toast));
-                    }
+                    refreshCategoryDownloadRow(c);
+                    if (userInitiated) { refreshCacheSnapshot(); showToast(getString(R.string.download_cancelled_toast)); }
                 }
-
-                @Override
-                public void onAlreadyCached(VistaCategory category) {
+                @Override public void onCapacityWarning(VistaCategory c, long estBytes, long capBytes) {
+                    if (!isInactive()) showToast(getString(R.string.cache_cap_warning_est_toast,
+                            VistaSettingsLogic.formatBytes(estBytes), VistaSettingsLogic.formatBytes(capBytes)));
+                }
+                @Override public void onAlreadyCached(VistaCategory c) {
                     if (!isInactive()) showToast(getString(R.string.download_already_cached_toast));
                 }
             };
@@ -147,46 +135,20 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
         refreshStatusPill();
 
         skipNextResumeRefresh = true;
-        mainHandler.post(() -> {
-            if (!isInactive() && enterBtn != null) {
-                enterBtn.requestFocus();
-            }
-        });
-
-        backdropLoader.preloadAll((category, bitmap) -> {
-            if (isInactive() || bitmap == null) return;
-            VistaSceneCardView card = sceneCards.get(category);
-            if (card != null) card.setBackdrop(bitmap);
-            if (category == activeWorld) {
-                stageBackdrop.setBackdrop(bitmap, false);
-                if (drawer != null) drawer.setPreviewBackdrop(bitmap);
-            }
-        });
-
+        mainHandler.post(() -> { if (!isInactive() && enterBtn != null) enterBtn.requestFocus(); });
+        reloadBackdrops();
         assetLoader.loadAsync(getAssets(), data -> {
             if (isInactive()) return;
-            allClips = data != null && data.catalog != null
-                    ? data.catalog.clips() : Collections.emptyList();
-            catalogLoaded = true;
-            refreshDynamicViews();
-            refreshCacheSnapshot();
+            allClips = data != null && data.catalog != null ? data.catalog.clips() : Collections.emptyList();
+            catalogLoaded = true; refreshDynamicViews(); refreshCacheSnapshot();
         });
     }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (skipNextResumeRefresh) {
-            skipNextResumeRefresh = false;
-            return;
-        }
-        if (presetChipRow != null) {
-            VistaSettingsRows.updateChipSelection(
-                    presetChipRow, density, VistaSettingsLogic.indexOf(
-                            VistaSettingsLogic.PRESET_OPTIONS, settings.overlayPreset()));
-        }
-        refreshOverlayPreview();
-        refreshDynamicViews();
+    @Override protected void onResume() {
+        super.onResume(); resumed = true;
+        if (backdropsTrimmed && backdropLoader != null) { backdropsTrimmed = false; reloadBackdrops(); }
+        if (skipNextResumeRefresh) { skipNextResumeRefresh = false; return; }
+        if (presetChipRow != null) VistaSettingsRows.updateChipSelection(presetChipRow, density, VistaSettingsLogic.indexOf(VistaSettingsLogic.PRESET_OPTIONS, settings.overlayPreset()));
+        refreshOverlayPreview(); refreshDynamicViews();
         if (catalogLoaded) refreshCacheSnapshot();
     }
 
@@ -206,24 +168,74 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
     }
 
     @Override
+    protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
         if (isFinishing() && actions != null) actions.cancelActiveDownloads();
+        if (!isChangingConfigurations() && backdropLoader != null) {
+            trimBackdrops(EnumSet.of(activeWorld));
+        }
         super.onStop();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (backdropLoader == null) return;
+        boolean dropAll = !resumed && (level >= TRIM_MEMORY_BACKGROUND
+                || level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL);
+        if (dropAll || level >= TRIM_MEMORY_UI_HIDDEN || level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL) {
+            trimBackdrops(dropAll ? Collections.emptySet() : EnumSet.of(activeWorld));
+        }
+    }
+
+    private void reloadBackdrops() {
+        backdropLoader.preloadAll((category, bitmap) -> {
+            if (isInactive() || bitmap == null) return;
+            VistaSceneCardView card = sceneCards.get(category);
+            if (card != null) card.setBackdrop(bitmap);
+            if (category == activeWorld) {
+                stageBackdrop.setBackdrop(bitmap, false);
+                if (drawer != null) drawer.setPreviewBackdrop(bitmap);
+            }
+        });
+    }
+
+    private void trimBackdrops(Set<VistaCategory> keep) {
+        for (Map.Entry<VistaCategory, VistaSceneCardView> entry : sceneCards.entrySet()) {
+            if (!keep.contains(entry.getKey()) && entry.getValue() != null) entry.getValue().setBackdrop(null);
+        }
+        Bitmap kept = keep.contains(activeWorld) ? backdropLoader.getCached(activeWorld) : null;
+        if (drawer != null) drawer.setPreviewBackdrop(kept);
+        if (stageBackdrop != null) {
+            if (keep.isEmpty()) stageBackdrop.clearReferences();
+            else stageBackdrop.detachIfNot(kept);
+        }
+        backdropLoader.trimUnused(keep);
+        if (keep.contains(activeWorld) && kept == null) reloadActiveWorldBackdrop();
+        backdropsTrimmed = true;
+    }
+    private void reloadActiveWorldBackdrop() {
+        backdropLoader.loadAsync(activeWorld, (c, bm) -> {
+            if (isInactive() || bm == null) return;
+            VistaSceneCardView card = sceneCards.get(c); if (card != null) card.setBackdrop(bm);
+            if (c == activeWorld) { stageBackdrop.setBackdrop(bm, false); if (drawer != null) drawer.setPreviewBackdrop(bm); }
+        });
     }
 
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacksAndMessages(null);
+        for (VistaSceneCardView card : sceneCards.values()) if (card != null) card.setBackdrop(null);
+        if (drawer != null) drawer.setPreviewBackdrop(null);
         if (stageBackdrop != null) stageBackdrop.clearReferences();
-        if (backdropLoader != null) {
-            backdropLoader.release();
-            backdropLoader = null;
-        }
+        if (backdropLoader != null) { backdropLoader.release(); backdropLoader = null; }
         assetLoader.release();
-        if (actions != null) {
-            actions.release();
-            actions = null;
-        }
+        if (actions != null) { actions.release(); actions = null; }
         super.onDestroy();
     }
 
@@ -361,14 +373,14 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
         refreshHeroCopy(true);
         Bitmap cached = backdropLoader.getCached(cat);
         if (cached != null) {
+            VistaSceneCardView card = sceneCards.get(cat); if (card != null) card.setBackdrop(cached);
             stageBackdrop.setBackdrop(cached, true);
             if (drawer != null) drawer.setPreviewBackdrop(cached);
         } else {
             backdropLoader.loadAsync(cat, (c, bm) -> {
-                if (!isInactive() && bm != null && c == activeWorld) {
-                    stageBackdrop.setBackdrop(bm, true);
-                    if (drawer != null) drawer.setPreviewBackdrop(bm);
-                }
+                if (isInactive() || bm == null) return;
+                VistaSceneCardView card = sceneCards.get(c); if (card != null) card.setBackdrop(bm);
+                if (c == activeWorld) { stageBackdrop.setBackdrop(bm, true); if (drawer != null) drawer.setPreviewBackdrop(bm); }
             });
         }
     }
@@ -381,8 +393,7 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
             return;
         }
         settings.setEnabledCategories(next);
-        refreshSceneCards();
-        refreshStatusPill();
+        refreshDynamicViews();
     }
 
     private void refreshHeroCopy(boolean showWorld) {
@@ -397,12 +408,15 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
     }
 
     private void refreshDynamicViews() {
+        currentSnapshot = VistaHomePresenter.build(
+                allClips, settings.enabledCategories(), settings.offlineOnly(),
+                QualityMode.fromSetting(settings.qualityMode()),
+                displayCaps.supportsHdr, displayCaps.supportsDolbyVision,
+                displayCaps.supportsHevc10Bit, cachedByClipId);
         refreshStatusPill();
         refreshSceneCards();
         refreshCacheUsageRow();
-        for (VistaCategory cat : VistaCategory.values()) {
-            refreshCategoryDownloadRow(cat);
-        }
+        for (VistaCategory cat : VistaCategory.values()) refreshCategoryDownloadRow(cat);
     }
 
     private void refreshStatusPill() {
@@ -413,8 +427,7 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
             if (offlineHintView != null) offlineHintView.setVisibility(View.GONE);
             return;
         }
-        int ready = VistaSettingsLogic.countReadyClips(
-                allClips, settings.enabledCategories(), settings.offlineOnly(), cachedByClipId);
+        int ready = currentSnapshot.readyClips;
         statusPillView.setText(getString(R.string.play_ready_summary,
                 ready, quality, VistaSettingsLogic.formatBytes(usedCacheBytes)));
         if (offlineHintView != null) {
@@ -425,14 +438,10 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
 
     private void refreshSceneCards() {
         Set<VistaCategory> enabled = settings.enabledCategories();
-        Map<VistaCategory, CategoryStats> statsMap = VistaSettingsLogic.computeCategoryStats(
-                allClips, cachedByClipId, QualityMode.fromSetting(settings.qualityMode()),
-                displayCaps.supportsHdr, displayCaps.supportsDolbyVision,
-                displayCaps.supportsHevc10Bit);
         for (VistaCategory cat : VistaCategory.values()) {
             VistaSceneCardView card = sceneCards.get(cat);
             if (card == null) continue;
-            CategoryStats stats = statsMap.get(cat);
+            CategoryStats stats = currentSnapshot.statsFor(cat);
             boolean on = enabled.contains(cat);
             String meta = catalogLoaded
                     ? getString(R.string.card_meta_short, stats.totalClips, stats.cachedClips)
@@ -448,37 +457,22 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
     @Override public long totalRamBytes() { return VistaPlaybackProfile.readTotalRamBytes(this); }
     @Override public Bitmap previewBackdrop() { return drawer != null ? drawer.previewBackdrop() : null; }
 
-    @Override
-    public void onDrawerSectionClearing() {
-        resetClearConfirm();
-        categoryDownloadRows.clear();
-        presetChipRow = null;
-        cacheUsageRow = null;
-        overlayPreview = null;
+    @Override public void onDrawerSectionClearing() {
+        resetClearConfirm(); categoryDownloadRows.clear();
+        presetChipRow = null; cacheUsageRow = null; overlayPreview = null;
     }
-
+    @Override public void onPlaybackSettingChanged() { refreshDynamicViews(); }
     @Override public void onPresetChipRowCreated(LinearLayout row) { this.presetChipRow = row; }
     @Override public void onOverlayPreviewCreated(VistaOverlayPreviewCard p) { this.overlayPreview = p; }
-
-    @Override
-    public void refreshOverlayPreview() {
+    @Override public void refreshOverlayPreview() {
         if (overlayPreview != null) {
             overlayPreview.update(previewBackdrop(),
-                    OverlayPreset.fromWireKey(settings.overlayPreset()),
-                    settings.poiLanguage());
+                    OverlayPreset.fromWireKey(settings.overlayPreset()), settings.poiLanguage());
         }
     }
-
-    @Override
-    public void onCacheUsageRowCreated(LinearLayout row) {
-        this.cacheUsageRow = row;
-        refreshCacheUsageRow();
-    }
-
-    @Override
-    public void onCategoryDownloadRowCreated(VistaCategory cat, LinearLayout row) {
-        categoryDownloadRows.put(cat, row);
-        refreshCategoryDownloadRow(cat);
+    @Override public void onCacheUsageRowCreated(LinearLayout row) { this.cacheUsageRow = row; refreshCacheUsageRow(); }
+    @Override public void onCategoryDownloadRowCreated(VistaCategory cat, LinearLayout row) {
+        categoryDownloadRows.put(cat, row); refreshCategoryDownloadRow(cat);
     }
 
     @Override
@@ -508,8 +502,9 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
             return;
         }
         resetClearConfirm();
-        actions.clearCache(allClips, this::applyCacheSnapshot);
-        showToast(getString(R.string.cache_cleared_toast));
+        actions.clearCache(allClips, r -> {
+            if (!isInactive()) showToast(getString(r.succeeded ? R.string.cache_cleared_toast : R.string.cache_clear_failed_toast));
+        }, this::applyCacheSnapshot);
     }
 
     private void resetClearConfirm() {
@@ -523,7 +518,15 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
 
     private void applyCacheSnapshot(Map<String, Set<QualityTier>> map, long used) {
         if (isInactive()) return;
-        cachedByClipId = new HashMap<>(map);
+        Map<String, Set<QualityTier>> mutableCopy = new HashMap<>();
+        if (map != null) {
+            for (Map.Entry<String, Set<QualityTier>> entry : map.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                    mutableCopy.put(entry.getKey(), EnumSet.copyOf(entry.getValue()));
+                }
+            }
+        }
+        cachedByClipId = mutableCopy;
         usedCacheBytes = used;
         refreshDynamicViews();
     }
@@ -556,35 +559,26 @@ public class VistaHomeActivity extends Activity implements VistaSettingsSections
                     getString(R.string.action_cancel), false, true);
             return;
         }
-        CategoryStats stats = VistaSettingsLogic.computeCategoryStats(
-                allClips, cachedByClipId, QualityMode.fromSetting(settings.qualityMode()),
-                displayCaps.supportsHdr, displayCaps.supportsDolbyVision,
-                displayCaps.supportsHevc10Bit).get(category);
+        CategoryStats stats = currentSnapshot.statsFor(category);
         String summary = getString(R.string.cat_count_summary, stats.totalClips, stats.cachedClips);
         boolean allCached = stats.totalClips > 0 && stats.cachedClips >= stats.totalClips;
         String badge = getString(allCached ? R.string.action_all_cached : R.string.action_download);
         VistaSettingsRows.updateActionRow(row, density, summary, badge, allCached, false);
     }
 
-    @Override
-    public void showToast(String message) {
+    @Override public void showToast(String message) {
         if (activeToast != null) activeToast.cancel();
         activeToast = Toast.makeText(this, message, Toast.LENGTH_SHORT);
         activeToast.show();
     }
-
     private boolean isInactive() { return isFinishing() || isDestroyed(); }
     private int dp(int v) { return Math.round(v * density); }
     private static void noClip(ViewGroup g) { g.setClipChildren(false); g.setClipToPadding(false); }
-
     private static FrameLayout.LayoutParams matchParent() {
-        return new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
     }
-
     private LinearLayout.LayoutParams wrapLp(int leftDp, int topDp) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(leftDp); lp.topMargin = dp(topDp); return lp;
     }
 }

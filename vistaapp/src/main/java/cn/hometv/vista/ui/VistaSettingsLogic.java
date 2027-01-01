@@ -79,6 +79,77 @@ final class VistaSettingsLogic {
         }
     }
 
+    static final class CategoryDownloadPlan {
+        final List<DownloadItem> items;
+        final long totalEstimatedBytes;
+        final boolean exceedsCap;
+
+        CategoryDownloadPlan(List<DownloadItem> items, long totalEstimatedBytes, boolean exceedsCap) {
+            this.items = items;
+            this.totalEstimatedBytes = totalEstimatedBytes;
+            this.exceedsCap = exceedsCap;
+        }
+    }
+
+    static final class CategoryReconcileResult {
+        final int requestedCount;
+        final int failedCount;
+        final int evictedCount;
+        final int retainedCount;
+        final boolean capExceeded;
+
+        CategoryReconcileResult(
+                int requestedCount, int failedCount, int evictedCount,
+                int retainedCount, boolean capExceeded) {
+            this.requestedCount = requestedCount;
+            this.failedCount = failedCount;
+            this.evictedCount = evictedCount;
+            this.retainedCount = retainedCount;
+            this.capExceeded = capExceeded;
+        }
+    }
+
+    static CategoryDownloadPlan planCategoryDownload(List<DownloadItem> items, long capBytes) {
+        List<DownloadItem> safe = items != null ? items : Collections.emptyList();
+        long sum = 0L;
+        for (DownloadItem item : safe) {
+            if (item != null && item.clip != null && item.clip.estimatedBytes > 0L) {
+                long est = (item.tier == QualityTier.FHD_SDR || item.tier == QualityTier.FHD_AVC)
+                        ? Math.max(1L, (long) (item.clip.estimatedBytes * 0.35))
+                        : item.clip.estimatedBytes;
+                sum += est;
+            }
+        }
+        boolean exceeds = capBytes > 0L && sum > capBytes;
+        return new CategoryDownloadPlan(Collections.unmodifiableList(new ArrayList<>(safe)), sum, exceeds);
+    }
+
+    static CategoryReconcileResult reconcileCategoryDownload(
+            List<DownloadItem> requested,
+            Set<String> failedClipIds,
+            boolean capExceeded,
+            Map<String, Set<QualityTier>> postCachedMap) {
+        List<DownloadItem> safe = requested != null ? requested : Collections.emptyList();
+        int failed = 0;
+        int evicted = 0;
+        int retained = 0;
+        for (DownloadItem item : safe) {
+            if (item == null || item.clip == null) {
+                continue;
+            }
+            if (failedClipIds != null && failedClipIds.contains(item.clip.id)) {
+                failed++;
+                continue;
+            }
+            if (hasTier(item.clip, item.tier, postCachedMap)) {
+                retained++;
+            } else {
+                evicted++;
+            }
+        }
+        return new CategoryReconcileResult(safe.size(), failed, evicted, retained, capExceeded);
+    }
+
     private VistaSettingsLogic() {
     }
 

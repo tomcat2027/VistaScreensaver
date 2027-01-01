@@ -252,8 +252,30 @@ public final class VistaQualityPolicy {
             QualityTier current,
             boolean offlineOnly,
             Set<QualityTier> cachedTiers) {
+        return nextFallbackTier(clip, current, true, false, offlineOnly, cachedTiers);
+    }
+
+    /**
+     * Capability-aware fallback selector shared by initial selection, runtime error recovery, and
+     * offline checks. When {@code codecFailed || !supportsHevc10Bit}, jumps directly to
+     * {@link QualityTier#FHD_AVC} instead of retrying intermediate HEVC tiers.
+     */
+    public QualityTier nextFallbackTier(
+            VistaClip clip,
+            QualityTier current,
+            boolean supportsHevc10Bit,
+            boolean codecFailed,
+            boolean offlineOnly,
+            Set<QualityTier> cachedTiers) {
         if (clip == null || current == null) {
             return null;
+        }
+        if (codecFailed || !supportsHevc10Bit) {
+            if (current == QualityTier.FHD_AVC) {
+                return null;
+            }
+            return isUsable(clip, QualityTier.FHD_AVC, offlineOnly, cachedTiers)
+                    ? QualityTier.FHD_AVC : null;
         }
         QualityTier lower = lowerTier(current);
         if (lower == null) {

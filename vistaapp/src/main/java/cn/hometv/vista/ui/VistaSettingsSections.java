@@ -26,6 +26,7 @@ final class VistaSettingsSections {
         long totalRamBytes();
         Bitmap previewBackdrop();
         void onDrawerSectionClearing();
+        void onPlaybackSettingChanged();
         void onClearCacheClicked();
         void onCacheCapSelected(long capBytes);
         void onCategoryDownloadClicked(VistaCategory category);
@@ -125,7 +126,10 @@ final class VistaSettingsSections {
                 ctx, density, upId, ctx.getString(R.string.row_quality_title),
                 qualityLabels, VistaSettingsLogic.indexOf(
                         VistaSettingsLogic.QUALITY_OPTIONS, settings.qualityMode()),
-                idx -> settings.setQualityMode(VistaSettingsLogic.QUALITY_OPTIONS[idx]));
+                idx -> {
+                    settings.setQualityMode(VistaSettingsLogic.QUALITY_OPTIONS[idx]);
+                    host.onPlaybackSettingChanged();
+                });
         container.addView(qualityRow);
 
         String[] orderLabels = {
@@ -222,7 +226,10 @@ final class VistaSettingsSections {
         LinearLayout offlineRow = addToggleRow(ctx, density, container, upId,
                 ctx.getString(R.string.row_offline_only_title),
                 ctx.getString(R.string.row_offline_only_desc), true,
-                settings::offlineOnly, settings::setOfflineOnly, null);
+                settings::offlineOnly, v -> {
+                    settings.setOfflineOnly(v);
+                    host.onPlaybackSettingChanged();
+                }, null);
 
         addToggleRow(ctx, density, container, View.NO_ID,
                 ctx.getString(R.string.row_auto_warmup_title),

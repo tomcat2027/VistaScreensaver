@@ -118,11 +118,22 @@ final class VistaSceneCardView extends View {
     }
 
     void bind(String title, String meta, String statusText, boolean enabled, float cacheRatio) {
-        this.title = title != null ? title : "";
-        this.meta = meta != null ? meta : "";
-        this.statusText = statusText != null ? statusText : "";
+        String safeTitle = title != null ? title : "";
+        String safeMeta = meta != null ? meta : "";
+        String safeStatus = statusText != null ? statusText : "";
+        float safeRatio = Math.max(0f, Math.min(1f, cacheRatio));
+        if (safeTitle.equals(this.title)
+                && safeMeta.equals(this.meta)
+                && safeStatus.equals(this.statusText)
+                && enabled == this.enabledCategory
+                && Float.compare(safeRatio, this.cacheRatio) == 0) {
+            return;
+        }
+        this.title = safeTitle;
+        this.meta = safeMeta;
+        this.statusText = safeStatus;
         this.enabledCategory = enabled;
-        this.cacheRatio = Math.max(0f, Math.min(1f, cacheRatio));
+        this.cacheRatio = safeRatio;
         setContentDescription(this.title + ", " + this.meta + ", " + this.statusText);
         invalidate();
     }

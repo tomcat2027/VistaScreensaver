@@ -164,6 +164,25 @@ public final class VistaPlaylistQueueTest {
                 .cachedTiersFor(b).isEmpty());
     }
 
+    @Test
+    public void offlineSkipStepsAcrossEligibleCachedClipsForMultiDelta() {
+        VistaClip a = clip("a");
+        VistaClip b = clip("b");
+        VistaClip c = clip("c");
+        VistaClip d = clip("d");
+        VistaPlaylistQueue queue = new VistaPlaylistQueue();
+        queue.setClips(Arrays.asList(a, b, c, d), false);
+        Map<String, Set<QualityTier>> cache = new HashMap<>();
+        cache.put("a", EnumSet.of(QualityTier.FHD_AVC));
+        cache.put("c", EnumSet.of(QualityTier.FHD_AVC));
+        cache.put("d", EnumSet.of(QualityTier.FHD_AVC));
+        VistaPlaylistQueue.CacheLookup lookup = item -> cache.getOrDefault(item.id, Collections.emptySet());
+
+        assertEquals("a", queue.selectInitial(true, lookup).id);
+        assertEquals("d", queue.skip(2, true, lookup).id);
+        assertEquals("a", queue.skip(-2, true, lookup).id);
+    }
+
     private static VistaClip clip(String id) {
         return clip(id, TimeOfDay.ANY);
     }

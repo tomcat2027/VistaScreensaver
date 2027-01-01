@@ -37,7 +37,7 @@ import javax.net.ssl.HttpsURLConnection;
 final class VistaHttpDataSource extends BaseDataSource {
     static final int MAX_REDIRECTS = 5;
     private static final String USER_AGENT = "HomeTV-Vista/1.0";
-    private static final int SKIP_BUFFER_BYTES = 4096;
+    private static final VistaRangeTracker RANGE_TRACKER = new VistaRangeTracker();
 
     private HttpsURLConnection connection;
     private InputStream inputStream;
@@ -97,6 +97,10 @@ final class VistaHttpDataSource extends BaseDataSource {
         if (!VistaCatalog.isAllowedUrl(currentUrl)) {
             throw new IOException("Blocked untrusted Vista stream URL");
         }
+        if (spec.position > VistaRangeTracker.MAX_PREFIX_DISCARD_BYTES
+                && RANGE_TRACKER.isRangeLikelyIgnored(currentUrl)) {
+            throw new DataSourceException(DataSourceException.POSITION_OUT_OF_RANGE);
+        }
 
         this.dataSpec = spec;
         this.bytesRead = 0L;
@@ -110,6 +114,7 @@ final class VistaHttpDataSource extends BaseDataSource {
 
         int code = conn.getResponseCode();
         String message = conn.getResponseMessage();
+        String resolvedUrl = resolvedUri.toString();
         if (code == HttpURLConnection.HTTP_BAD_REQUEST + 16) { // HTTP 416 Range Not Satisfiable
             closeConnectionQuietly();
             throw new DataSourceException(DataSourceException.POSITION_OUT_OF_RANGE);
@@ -132,7 +137,26 @@ final class VistaHttpDataSource extends BaseDataSource {
                 closeConnectionQuietly();
                 throw invalidRange;
             }
+            RANGE_TRACKER.recordPartialSupported(currentUrl);
+            if (!currentUrl.equals(resolvedUrl)) {
+                RANGE_TRACKER.recordPartialSupported(resolvedUrl);
+            }
+            if (spec.position > 0L) {
+                // Restore full read timeout on successful ranged 206 media reads.
+                try { conn.setReadTimeout((int) VistaPlaybackProfile.HTTP_READ_TIMEOUT_MS); } catch (RuntimeException ignored) {}
+            }
             if (contentLength < 0L) contentLength = rangedLength;
+        } else if (code == HttpURLConnection.HTTP_OK && spec.position > 0L) {
+            RANGE_TRACKER.recordIgnoredRange(currentUrl);
+            if (!currentUrl.equals(resolvedUrl)) {
+                RANGE_TRACKER.recordIgnoredRange(resolvedUrl);
+            }
+            try {
+                VistaRangeTracker.validateUnrangedSkip(spec.position);
+            } catch (DataSourceException tooLarge) {
+                closeConnectionQuietly();
+                throw tooLarge;
+            }
         }
         bytesToRead = readLength(code, spec.position, spec.length, contentLength, encoding);
         try {
@@ -141,7 +165,12 @@ final class VistaHttpDataSource extends BaseDataSource {
                 this.inputStream = new GZIPInputStream(this.inputStream);
             }
             if (code == HttpURLConnection.HTTP_OK && spec.position > 0L) {
-                skipFully(this.inputStream, spec.position);
+                VistaRangeTracker.skipWithBudget(
+                        this.inputStream, spec.position,
+                        VistaRangeTracker.SKIP_TIMEOUT_MS, System::nanoTime,
+                        ms -> { try { conn.setReadTimeout(ms); } catch (RuntimeException ignored) {} });
+                // Restore full read timeout for subsequent media reads after prefix discard completes.
+                try { conn.setReadTimeout((int) VistaPlaybackProfile.HTTP_READ_TIMEOUT_MS); } catch (RuntimeException ignored) {}
             }
         } catch (IOException ex) {
             close();
@@ -215,6 +244,10 @@ final class VistaHttpDataSource extends BaseDataSource {
         String currentUrl = startUrl;
         int redirects = 0;
         while (true) {
+            if (spec.position > VistaRangeTracker.MAX_PREFIX_DISCARD_BYTES
+                    && RANGE_TRACKER.isRangeLikelyIgnored(currentUrl)) {
+                throw new DataSourceException(DataSourceException.POSITION_OUT_OF_RANGE);
+            }
             HttpsURLConnection conn = makeConnection(currentUrl, spec);
             int code;
             try {
@@ -246,7 +279,10 @@ final class VistaHttpDataSource extends BaseDataSource {
         HttpsURLConnection conn = (HttpsURLConnection) raw;
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout((int) VistaPlaybackProfile.HTTP_CONNECT_TIMEOUT_MS);
-        conn.setReadTimeout((int) VistaPlaybackProfile.HTTP_READ_TIMEOUT_MS);
+        long readTimeout = spec.position > 0L
+                ? Math.min(VistaPlaybackProfile.HTTP_READ_TIMEOUT_MS, VistaRangeTracker.SKIP_TIMEOUT_MS)
+                : VistaPlaybackProfile.HTTP_READ_TIMEOUT_MS;
+        conn.setReadTimeout((int) readTimeout);
         conn.setRequestMethod(spec.getHttpMethodString());
         conn.setUseCaches(false);
         conn.setDoInput(true);
@@ -381,25 +417,6 @@ final class VistaHttpDataSource extends BaseDataSource {
             return value >= 0L ? value : C.LENGTH_UNSET;
         } catch (NumberFormatException ignored) {
             return C.LENGTH_UNSET;
-        }
-    }
-
-    private static void skipFully(InputStream stream, long bytesToSkip) throws IOException {
-        if (bytesToSkip <= 0L) {
-            return;
-        }
-        byte[] buffer = new byte[SKIP_BUFFER_BYTES];
-        long remaining = bytesToSkip;
-        while (remaining > 0L) {
-            if (Thread.interrupted()) {
-                throw new InterruptedIOException();
-            }
-            int chunk = (int) Math.min(remaining, buffer.length);
-            int read = stream.read(buffer, 0, chunk);
-            if (read == -1) {
-                throw new EOFException("Stream ended before requested start position");
-            }
-            remaining -= read;
         }
     }
 

@@ -103,7 +103,9 @@
     <string name="action_clear_cache">Clear Cache</string>
     <string name="action_clear_cache_confirm">Confirm Clear?</string>
     <string name="cache_cleared_toast">Vista cache cleared</string>
+    <string name="cache_clear_failed_toast">Failed to clear some cache entries; please retry</string>
     <string name="cache_cap_too_small">A clip exceeds the cache limit. Increase the limit or lower the quality.</string>
+    <string name="cache_cap_warning_est_toast">Estimated download %1$s exceeds %2$s limit; older clips may be evicted</string>
     <string name="cache_cap_deferred_toast">Cache limit saved; applies on restart or when idle</string>
     <string name="cache_download_section_title">Offline Category Cache</string>
     <string name="action_download">Download</string>
@@ -113,6 +115,7 @@
     <string name="download_progress_unknown_fmt">Downloading %1$d/%2$d · %3$s</string>
     <string name="download_complete_toast">Category cache complete</string>
     <string name="download_partial_toast" tools:ignore="PluralsCandidate">Cache finished (%1$d failed)</string>
+    <string name="download_evicted_toast" tools:ignore="PluralsCandidate">Cache limit reached: %1$d earlier clips evicted</string>
     <string name="download_cancelled_toast">Download cancelled</string>
     <string name="download_already_cached_toast">All clips in this category are already cached</string>
 

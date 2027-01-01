@@ -293,4 +293,24 @@ public final class VistaQualityPolicyTest {
         assertNull(policy.selectSessionTier(clip, QualityMode.AUTO,
                 true, true, true, true, true, EnumSet.of(QualityTier.UHD_HDR), true));
     }
+
+    @Test public void capabilityAwareFallbackJumpsStraightToAvcOnCodecFailure() {
+        VistaClip clip = sampleClip(URL_HDR, URL_SDR, URL_FHD, URL_AVC);
+        // Network/non-codec failure still steps downward normally.
+        assertEquals(QualityTier.UHD_SDR, policy.nextFallbackTier(clip, QualityTier.UHD_HDR, true, false, false, null));
+        // Codec failure jumps straight from UHD_HDR -> FHD_AVC skipping HEVC intermediate tiers.
+        assertEquals(QualityTier.FHD_AVC, policy.nextFallbackTier(clip, QualityTier.UHD_HDR, true, true, false, null));
+        assertNull(policy.nextFallbackTier(clip, QualityTier.FHD_AVC, true, true, false, null));
+        // Offline-only without cached AVC returns null on codec failure.
+        assertNull(policy.nextFallbackTier(clip, QualityTier.UHD_HDR, true, true, true, EnumSet.of(QualityTier.UHD_SDR)));
+        assertEquals(QualityTier.FHD_AVC, policy.nextFallbackTier(
+                clip, QualityTier.UHD_HDR, false, false, true, EnumSet.of(QualityTier.FHD_AVC)));
+    }
+
+    @Test public void offlineFallbackPreservesLowerCachedAvcWhenBothHdrAndAvcCached() {
+        VistaClip clip = sampleClip(URL_HDR, URL_SDR, URL_FHD, URL_AVC);
+        EnumSet<QualityTier> cached = EnumSet.of(QualityTier.UHD_HDR, QualityTier.FHD_AVC);
+        assertEquals(QualityTier.FHD_AVC, policy.nextFallbackTier(
+                clip, QualityTier.UHD_HDR, true, false, true, cached));
+    }
 }
